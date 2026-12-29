@@ -1,8 +1,10 @@
 # NetWatch
 
-A network security tool for Linux, written in C. It pairs a fast TCP port scanner with a packet sniffer that shows why each port got its result, and warns you when someone attacks this computer, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
+A network security tool for Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, shows the packets behind each result, and warns you when someone attacks this computer, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
-![A scan in progress: a map of all ports fills in while open ports are listed](docs/screenshot-dark.png)
+![A finished scan: a map of all ports, and the open ones with their software and number of known flaws](docs/screenshot-dark.png)
+
+![The known flaws of one port, the most pressing first](docs/screenshot-flaws.png)
 
 <img src="docs/screenshot-narrow.png" width="300" alt="The same window at phone width in the light theme">
 
@@ -21,9 +23,18 @@ A network security tool for Linux, written in C. It pairs a fast TCP port scanne
 - **Live port map.** Every tile is a port, or a run of ports, and fills in as it is checked. Hover over one for details.
 - **Always responsive.** Results appear as they are found, and a scan can be stopped at any time.
 - **IPv4, IPv6 and hostnames.**
-- **Sortable results** with port, usual service and latency. Follows the system's light or dark theme.
+- **Sortable results** with port, service, known flaws and latency. Follows the system's light or dark theme.
 
-"Usual service" is the name registered for the port number, not a check of what is really running there.
+### Vulnerability check
+
+- **Identifies the software** behind each open port from its own replies, such as OpenSSH 9.6p1. It knows web, mail, file transfer, database and remote login servers, also behind TLS.
+- **Looks up known flaws** for that exact version in the US [National Vulnerability Database](https://nvd.nist.gov/), with severity scores and a mark on flaws that are used in real attacks.
+- **Honest about doubt.** It says when a version can't be told, when a flaw only affects some setups, and when a Linux distribution may have fixed flaws without changing the version number.
+- **Private.** Only program names and versions are sent to the database, never the scanned address. It can be turned off in the scan options.
+
+A name with a question mark is only the usual service for that port number. A listed flaw means that the version is affected, not that the check tried to exploit it.
+
+This product uses the NVD API but is not endorsed or certified by the NVD.
 
 ### Sniffer
 
@@ -71,7 +82,7 @@ Anyone who can run that copy can then capture traffic with it.
 make test
 ```
 
-The tests need no GUI libraries and no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
+The tests need no GUI libraries and no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners and database replies get the same treatment. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ### Trying the attacks
 
@@ -89,6 +100,12 @@ Both run inside a private network that exists only in that program, with no rout
 | `src/scanner.c` | Scan engine. No GUI code. |
 | `src/scanner_page.c` | The scanner screen. Runs the engine on a worker thread and collects results in batches. |
 | `src/port_map.c` | The live map widget. |
+| `src/service_probe.c` | Asks an open port what it runs, over plain TCP or TLS. |
+| `src/service.c` | Recognises programs and versions in the replies. |
+| `src/nvd.c` | Queries the vulnerability database within its request limit, and keeps replies for a day. |
+| `src/flaws.c`, `src/json.c` | Read the database's replies. |
+| `src/checker.c` | Runs those steps in the background after a scan. |
+| `src/flaw_view.c` | The details of one port. |
 | `src/capture.c` | Captures packets with libpcap on its own thread. No GUI code. |
 | `src/decode.c` | Turns raw bytes into addresses, ports and flags, checking every length. |
 | `src/scan_watch.c` | Works out each port's result from the packets seen. |

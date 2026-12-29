@@ -6,8 +6,11 @@ GUI_PKGS = libadwaita-1 libpcap
 GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c src/scanner.c \
            src/sniffer_page.c src/packet_view.c src/scan_view.c src/table.c \
            src/capture.c src/decode.c src/scan_watch.c src/attack_watch.c \
-           src/alerts_page.c src/router.c src/resources.c
-TESTS    = tests/test_scanner tests/test_decode tests/test_scan_watch tests/test_attack_watch
+           src/alerts_page.c src/router.c src/checker.c src/flaw_view.c \
+           src/nvd.c src/service_probe.c src/service.c src/flaws.c src/json.c \
+           src/resources.c
+TESTS    = tests/test_scanner tests/test_decode tests/test_scan_watch \
+           tests/test_attack_watch tests/test_service tests/test_flaws tests/test_probe
 SANITIZE = -fsanitize=address,undefined
 
 all: netwatch
@@ -47,12 +50,29 @@ test-live: tests/attack_lab
 demo: tests/attack_lab netwatch
 	./tests/attack_lab ./netwatch
 
+tests/test_service: tests/test_service.c src/service.c src/service.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_service.c src/service.c -o $@
+
+tests/test_flaws: tests/test_flaws.c src/flaws.c src/flaws.h src/json.c src/json.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_flaws.c src/flaws.c src/json.c -o $@
+
+tests/test_probe: tests/test_probe.c src/service_probe.c src/service_probe.h \
+                  src/service.c src/service.h src/scanner.c src/scanner.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_probe.c src/service_probe.c src/service.c src/scanner.c -o $@ \
+	    $$(pkg-config --cflags --libs gio-2.0) -pthread
+
 # These tests need no GUI libraries, no libpcap and no administrator rights.
 test: $(TESTS)
 	./tests/test_scanner
 	./tests/test_decode
 	./tests/test_scan_watch
 	./tests/test_attack_watch
+	./tests/test_service
+	./tests/test_flaws
+	./tests/test_probe
 
 clean:
 	rm -f netwatch src/resources.c $(TESTS) tests/attack_lab

@@ -1,7 +1,11 @@
 #include "scanner_page.h"
 
+#include "checker.h"
+#include "flaw_view.h"
+#include "nvd.h"
 #include "port_map.h"
 #include "scanner.h"
+#include "table.h"
 
 #include <errno.h>
 #include <netdb.h>
@@ -9,6 +13,10 @@
 
 /* How often the window picks up results from the scan thread. */
 #define REFRESH_MS 50
+
+/* A machine with more open ports than this is most likely a decoy that accepts
+ * everything, so only the first ones are checked. */
+#define MAX_CHECKED 200
 
 /* ---- One row of the results table ---- */
 
@@ -19,10 +27,26 @@ struct _PortRow {
     GObject parent;
     guint16 port;
     double latency_ms;
-    char service[64];
+    char usual[64];    /* the name registered for the port number */
+    gboolean checking; /* waiting to hear what it runs */
+    PortCheck *check;  /* NULL until then */
 };
 G_DEFINE_FINAL_TYPE(PortRow, port_row, G_TYPE_OBJECT)
-static void port_row_class_init(PortRowClass *klass) { (void)klass; }
+
+static guint row_changed;
+
+static void port_row_finalize(GObject *object)
+{
+    g_clear_pointer(&PORT_ROW(object)->check, port_check_unref);
+    G_OBJECT_CLASS(port_row_parent_class)->finalize(object);
+}
+
+static void port_row_class_init(PortRowClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = port_row_finalize;
+    row_changed = g_signal_new("changed", PORT_TYPE_ROW, G_SIGNAL_RUN_LAST, 0, NULL, NULL,
+                               NULL, G_TYPE_NONE, 0);
+}
 static void port_row_init(PortRow *row) { (void)row; }
 
 /* ---- A scan running on its own thread ---- */
@@ -140,10 +164,15 @@ struct _ScannerPage {
     GtkWidget *custom, *first, *last, *timeout;
     GtkWidget *headline, *status, *map;
     GtkWidget *stat_open, *stat_closed, *stat_filtered, *stat_time;
-    GtkWidget *results, *empty;
+    GtkWidget *check_flaws; /* the switch */
+    GtkWidget *results, *empty, *table, *checks;
+    GtkWidget *panels, *details, *details_title; /* the list, or one port */
+    GtkColumnViewColumn *latency;
     GListStore *rows;
+    PortRow *shown; /* the port in the details, or NULL */
 
     Job *job;
+    Checker *checker; /* runs after a scan; NULL before the first one */
     guint refresh_id;
     gint64 started_us;
     guint total;
@@ -194,10 +223,25 @@ static void get_range(ScannerPage *self, guint16 *first, guint16 *last)
     }
 }
 
+static void show_list(ScannerPage *self)
+{
+    g_clear_object(&self->shown);
+    gtk_stack_set_visible_child_name(GTK_STACK(self->panels), "list");
+}
+
+static void set_checks(ScannerPage *self, const char *text)
+{
+    gtk_label_set_text(GTK_LABEL(self->checks), text);
+    gtk_widget_set_visible(self->checks, text[0] != '\0');
+}
+
 /* Puts the page back to "nothing scanned yet" for the chosen range. */
 static void show_ready(ScannerPage *self)
 {
     guint16 first, last;
+    g_clear_pointer(&self->checker, checker_cancel);
+    show_list(self);
+    set_checks(self, "");
     get_range(self, &first, &last);
     port_map_reset(PORT_MAP(self->map), first, last);
     g_list_store_remove_all(self->rows);
@@ -226,6 +270,92 @@ static void set_running(ScannerPage *self, gboolean running)
     gtk_widget_set_sensitive(self->button, TRUE);
 }
 
+/* ---- Checking the open ports for known flaws ---- */
+
+static PortRow *row_at(ScannerPage *self, guint i)
+{
+    PortRow *row = g_list_model_get_item(G_LIST_MODEL(self->rows), i);
+    if (row)
+        g_object_unref(row); /* the store keeps it */
+    return row;
+}
+
+static void show_details(ScannerPage *self)
+{
+    set_text(self->details_title, "Port %u", self->shown->port);
+    gtk_scrolled_window_set_child(
+        GTK_SCROLLED_WINDOW(self->details),
+        flaw_view_new(self->shown->check, self->shown->usual, self->shown->latency_ms));
+}
+
+/* Says how far the checks are, or what they found. */
+static void show_progress(ScannerPage *self)
+{
+    guint asking = 0, looking = 0, flawed = 0, failed = 0, clean = 0;
+    PortRow *row;
+    for (guint i = 0; (row = row_at(self, i)); i++) {
+        asking += row->checking;
+        if (!row->check)
+            continue;
+        looking += row->check->state == CHECK_LOOKING_UP;
+        failed += row->check->state == CHECK_FAILED;
+        flawed += flaws_unconditional(&row->check->flaws) > 0;
+        clean += row->check->state == CHECK_DONE;
+    }
+    clean -= flawed;
+
+    if (asking > 0)
+        set_checks(self, "Asking each port what it runs…");
+    else if (looking > 0)
+        set_checks(self, "Looking up known flaws. This can take a minute.");
+    else if (flawed == 1)
+        set_checks(self, "1 port runs software with known flaws. Choose it for details.");
+    else if (flawed > 1)
+        set_text(self->checks, "%u ports run software with known flaws. Choose one for "
+                               "details.", flawed);
+    else if (failed > 0)
+        set_checks(self, "Couldn't look up known flaws. Choose a port to see why.");
+    else if (clean > 0)
+        set_checks(self, "No known flaws in the versions that could be identified.");
+    else
+        set_checks(self, "No port showed a version that can be looked up.");
+}
+
+static void on_check(PortCheck *check, gpointer data)
+{
+    ScannerPage *self = data;
+    PortRow *row;
+    guint i = 0;
+    while ((row = row_at(self, i)) && row->port != check->port)
+        i++;
+    if (!row)
+        return;
+    g_clear_pointer(&row->check, port_check_unref);
+    row->check = port_check_ref(check);
+    row->checking = FALSE;
+    g_signal_emit(row, row_changed, 0);
+    /* The new text can change the row's place. */
+    gtk_sorter_changed(gtk_column_view_get_sorter(GTK_COLUMN_VIEW(self->table)),
+                       GTK_SORTER_CHANGE_DIFFERENT);
+    if (row == self->shown)
+        show_details(self);
+    show_progress(self);
+}
+
+static void check_open_ports(ScannerPage *self, const Job *job)
+{
+    PortRow *row;
+    if (!gtk_switch_get_active(GTK_SWITCH(self->check_flaws)) || !row_at(self, 0))
+        return;
+    self->checker = checker_new(&job->config.target, job->host, on_check, self);
+    for (guint i = 0; i < MAX_CHECKED && (row = row_at(self, i)); i++) {
+        row->checking = TRUE;
+        checker_add(self->checker, row->port);
+        g_signal_emit(row, row_changed, 0);
+    }
+    show_progress(self);
+}
+
 static void finish(ScannerPage *self, unsigned done)
 {
     Job *job = g_steal_pointer(&self->job);
@@ -250,6 +380,10 @@ static void finish(ScannerPage *self, unsigned done)
             show_empty(self, stopped ? "No open ports were found before the scan stopped."
                                      : "No port in this range accepted a connection.");
     }
+    /* After the scan, so that these connections don't slow it down or show up
+     * among the packets that decided each port's result. */
+    if (!job->error && !stopped)
+        check_open_ports(self, job);
     job_free(job);
     set_running(self, FALSE);
     if (self->announced)
@@ -264,7 +398,7 @@ static void add_open_ports(ScannerPage *self, const GArray *found)
         PortRow *row = g_object_new(PORT_TYPE_ROW, NULL);
         row->port = open->port;
         row->latency_ms = open->latency_ms;
-        scan_service_name(open->port, row->service, sizeof row->service);
+        scan_service_name(open->port, row->usual, sizeof row->usual);
         g_ptr_array_add(rows, row);
     }
     g_list_store_splice(self->rows, g_list_model_get_n_items(G_LIST_MODEL(self->rows)), 0,
@@ -391,77 +525,127 @@ static void on_custom_changed(GtkSpinButton *changed, ScannerPage *self)
 
 /* ---- Results table ---- */
 
-typedef enum { COL_PORT, COL_SERVICE, COL_LATENCY } Column;
-
-static void on_cell_setup(GtkSignalListItemFactory *f, GtkListItem *item, gpointer col)
+static void port_text(gpointer item, char *text, gsize size)
 {
-    (void)f;
-    GtkWidget *label = gtk_label_new(NULL);
-    gtk_label_set_xalign(GTK_LABEL(label), 0);
-    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_margin_top(label, 4);
-    gtk_widget_set_margin_bottom(label, 4);
-    if (GPOINTER_TO_INT(col) == COL_PORT)
-        gtk_widget_add_css_class(label, "port");
-    if (GPOINTER_TO_INT(col) == COL_LATENCY)
-        gtk_widget_add_css_class(label, "latency");
-    gtk_list_item_set_child(item, label);
+    g_snprintf(text, size, "%u", PORT_ROW(item)->port);
 }
 
-static void on_cell_bind(GtkSignalListItemFactory *f, GtkListItem *item, gpointer col)
+/* The program if it was identified, else the usual one for this number. */
+static void service_text(gpointer item, char *text, gsize size)
 {
-    (void)f;
-    PortRow *row = gtk_list_item_get_item(item);
-    GtkWidget *label = gtk_list_item_get_child(item);
-    char text[64] = "";
+    PortRow *row = item;
+    text[0] = '\0';
+    if (row->check)
+        service_describe(&row->check->service, text, size);
+    if (!text[0])
+        g_snprintf(text, size, "%s%s", row->usual[0] ? row->usual : "unknown",
+                   row->usual[0] ? "?" : "");
+}
 
-    gtk_widget_remove_css_class(label, "dim-label");
-    switch ((Column)GPOINTER_TO_INT(col)) {
-    case COL_PORT:
-        g_snprintf(text, sizeof text, "%u", row->port);
-        break;
-    case COL_SERVICE:
-        g_strlcpy(text, row->service[0] ? row->service : "unknown", sizeof text);
-        if (!row->service[0])
-            gtk_widget_add_css_class(label, "dim-label");
-        break;
-    case COL_LATENCY:
-        g_snprintf(text, sizeof text, "%.2f ms", row->latency_ms);
-        break;
+static const char *service_color(gpointer item)
+{
+    PortRow *row = item;
+    return row->check && row->check->service.protocol[0] ? NULL : "dim-label";
+}
+
+static void flaws_text(gpointer item, char *text, gsize size)
+{
+    PortRow *row = item;
+    if (!row->check) {
+        g_strlcpy(text, row->checking ? "Checking…" : "–", size);
+        return;
     }
-    gtk_label_set_text(GTK_LABEL(label), text);
-}
-
-static int compare_rows(gconstpointer a, gconstpointer b, gpointer col)
-{
-    const PortRow *x = a, *y = b;
-    switch ((Column)GPOINTER_TO_INT(col)) {
-    case COL_SERVICE: return g_strcmp0(x->service, y->service);
-    case COL_LATENCY: return (x->latency_ms > y->latency_ms) -
-                             (x->latency_ms < y->latency_ms);
-    default: return (int)x->port - (int)y->port;
+    size_t count = flaws_unconditional(&row->check->flaws);
+    switch (row->check->state) {
+    case CHECK_LOOKING_UP: g_strlcpy(text, "Looking up…", size); break;
+    case CHECK_NO_VERSION: g_strlcpy(text, "Can't tell", size); break;
+    case CHECK_FAILED: g_strlcpy(text, "Lookup failed", size); break;
+    case CHECK_DONE:
+        if (count > 0)
+            g_snprintf(text, size, "%zu · %s", count,
+                       severity_name(flaws_worst(&row->check->flaws)));
+        else
+            g_strlcpy(text, row->check->flaws.count > 0 ? "Some setups" : "None known", size);
     }
 }
 
-static GtkColumnViewColumn *add_column(GtkColumnView *view, const char *title, Column col)
+static const char *flaws_color(gpointer item)
 {
-    GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
-    g_signal_connect(factory, "setup", G_CALLBACK(on_cell_setup), GINT_TO_POINTER(col));
-    g_signal_connect(factory, "bind", G_CALLBACK(on_cell_bind), GINT_TO_POINTER(col));
-    GtkColumnViewColumn *column = gtk_column_view_column_new(title, factory);
-    GtkSorter *sorter =
-        GTK_SORTER(gtk_custom_sorter_new(compare_rows, GINT_TO_POINTER(col), NULL));
-    gtk_column_view_column_set_sorter(column, sorter);
-    gtk_column_view_column_set_expand(column, TRUE);
-    gtk_column_view_append_column(view, column);
+    PortRow *row = item;
+    if (!row->check || flaws_unconditional(&row->check->flaws) == 0)
+        return "dim-label";
+    return flaw_view_severity_class(flaws_worst(&row->check->flaws));
+}
+
+static void latency_text(gpointer item, char *text, gsize size)
+{
+    g_snprintf(text, size, "%.2f ms", PORT_ROW(item)->latency_ms);
+}
+
+static int compare_ports(gconstpointer a, gconstpointer b, gpointer data)
+{
+    (void)data;
+    return (int)((const PortRow *)a)->port - (int)((const PortRow *)b)->port;
+}
+
+static int compare_services(gconstpointer a, gconstpointer b, gpointer data)
+{
+    char x[80], y[80];
+    (void)data;
+    service_text((gpointer)a, x, sizeof x);
+    service_text((gpointer)b, y, sizeof y);
+    return g_ascii_strcasecmp(x, y);
+}
+
+/* The worst severity first, then the number of flaws. */
+static int compare_flaws(gconstpointer a, gconstpointer b, gpointer data)
+{
+    const PortCheck *x = ((const PortRow *)a)->check, *y = ((const PortRow *)b)->check;
+    (void)data;
+    int worst_x = x ? (int)flaws_worst(&x->flaws) : -1;
+    int worst_y = y ? (int)flaws_worst(&y->flaws) : -1;
+    if (worst_x != worst_y)
+        return worst_y - worst_x;
+    size_t n_x = x ? flaws_unconditional(&x->flaws) : 0;
+    size_t n_y = y ? flaws_unconditional(&y->flaws) : 0;
+    return (n_x < n_y) - (n_x > n_y);
+}
+
+static int compare_latency(gconstpointer a, gconstpointer b, gpointer data)
+{
+    (void)data;
+    double x = ((const PortRow *)a)->latency_ms, y = ((const PortRow *)b)->latency_ms;
+    return (x > y) - (x < y);
+}
+
+static GtkColumnViewColumn *add_column(GtkColumnView *view, const TableColumn *column,
+                                       GCompareDataFunc compare)
+{
+    GtkColumnViewColumn *result = table_add_column(view, column);
+    GtkSorter *sorter = GTK_SORTER(gtk_custom_sorter_new(compare, NULL, NULL));
+    gtk_column_view_column_set_sorter(result, sorter);
     g_object_unref(sorter);
-    g_object_unref(column); /* the view keeps it */
-    return column;
+    return result;
+}
+
+static void on_row_activated(GtkColumnView *view, guint position, ScannerPage *self)
+{
+    g_clear_object(&self->shown);
+    self->shown =
+        g_list_model_get_item(G_LIST_MODEL(gtk_column_view_get_model(view)), position);
+    show_details(self);
+    gtk_stack_set_visible_child_name(GTK_STACK(self->panels), "details");
 }
 
 static GtkWidget *build_table(ScannerPage *self)
 {
+    static const TableColumn PORT = { "Port", port_text, NULL, "port", FALSE };
+    static const TableColumn SERVICE = { "Service", service_text, service_color, NULL, TRUE };
+    static const TableColumn FLAWS = { "Known flaws", flaws_text, flaws_color, NULL, FALSE };
+    static const TableColumn LATENCY = { "Latency", latency_text, NULL, "latency", FALSE };
+
     GtkWidget *view = gtk_column_view_new(NULL);
+    self->table = view;
     GtkColumnView *cv = GTK_COLUMN_VIEW(view);
     gtk_widget_add_css_class(view, "results");
     GtkSortListModel *sorted = gtk_sort_list_model_new(
@@ -472,9 +656,12 @@ static GtkWidget *build_table(ScannerPage *self)
     gtk_column_view_set_model(cv, selection);
     g_object_unref(selection);
 
-    GtkColumnViewColumn *port = add_column(cv, "Port", COL_PORT);
-    add_column(cv, "Usual service", COL_SERVICE);
-    add_column(cv, "Latency", COL_LATENCY);
+    GtkColumnViewColumn *port = add_column(cv, &PORT, compare_ports);
+    add_column(cv, &SERVICE, compare_services);
+    add_column(cv, &FLAWS, compare_flaws);
+    self->latency = add_column(cv, &LATENCY, compare_latency);
+    gtk_column_view_set_single_click_activate(cv, TRUE);
+    g_signal_connect(view, "activate", G_CALLBACK(on_row_activated), self);
     gtk_column_view_sort_by_column(cv, port, GTK_SORT_ASCENDING);
 
     GtkWidget *scroll = gtk_scrolled_window_new();
@@ -551,6 +738,23 @@ static GtkWidget *build_command_bar(ScannerPage *self)
     GtkWidget *settings = box_new(GTK_ORIENTATION_VERTICAL, 8, NULL);
     self->timeout = add_number(settings, "Timeout per port (ms)", 100, 10000, 100,
                                SCAN_DEFAULT_TIMEOUT_MS);
+    GtkWidget *check = box_new(GTK_ORIENTATION_HORIZONTAL, 8, NULL);
+    GtkWidget *check_label = label_new("Check for known flaws", NULL);
+    self->check_flaws = gtk_switch_new();
+    gtk_switch_set_active(GTK_SWITCH(self->check_flaws), TRUE);
+    gtk_widget_set_hexpand(check_label, TRUE);
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(self->check_flaws),
+                                   GTK_ACCESSIBLE_RELATION_LABELLED_BY, check_label, NULL, -1);
+    gtk_box_append(GTK_BOX(check), check_label);
+    gtk_box_append(GTK_BOX(check), self->check_flaws);
+    gtk_box_append(GTK_BOX(settings), check);
+    GtkWidget *hint = label_new("Asks each open port what it runs, then looks the version up in "
+                                "the US National Vulnerability Database. Only program names and "
+                                "versions are sent there. " NVD_NOTICE, "caption");
+    gtk_widget_add_css_class(hint, "dim-label");
+    gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 40);
+    gtk_box_append(GTK_BOX(settings), hint);
     GtkWidget *popover = gtk_popover_new();
     gtk_popover_set_child(GTK_POPOVER(popover), settings);
     self->options = gtk_menu_button_new();
@@ -644,7 +848,7 @@ static GtkWidget *build_map_panel(ScannerPage *self)
 
 static GtkWidget *build_results_panel(ScannerPage *self)
 {
-    self->results_panel = box_new(GTK_ORIENTATION_VERTICAL, 10, "panel");
+    GtkWidget *list = box_new(GTK_ORIENTATION_VERTICAL, 10, NULL);
 
     self->empty = gtk_label_new(NULL);
     gtk_label_set_wrap(GTK_LABEL(self->empty), TRUE);
@@ -663,9 +867,38 @@ static GtkWidget *build_results_panel(ScannerPage *self)
     gtk_widget_add_css_class(note, "dim-label");
     gtk_label_set_wrap(GTK_LABEL(note), TRUE);
 
-    gtk_box_append(GTK_BOX(self->results_panel), label_new("Open ports", "panel-title"));
-    gtk_box_append(GTK_BOX(self->results_panel), self->results);
-    gtk_box_append(GTK_BOX(self->results_panel), note);
+    self->checks = label_new("", "dim-label");
+    gtk_label_set_wrap(GTK_LABEL(self->checks), TRUE);
+
+    gtk_box_append(GTK_BOX(list), label_new("Open ports", "panel-title"));
+    gtk_box_append(GTK_BOX(list), self->checks);
+    gtk_box_append(GTK_BOX(list), self->results);
+    gtk_box_append(GTK_BOX(list), note);
+
+    GtkWidget *top = box_new(GTK_ORIENTATION_HORIZONTAL, 6, NULL);
+    GtkWidget *back = gtk_button_new_from_icon_name("go-previous-symbolic");
+    gtk_widget_add_css_class(back, "flat");
+    gtk_widget_set_tooltip_text(back, "Back to the open ports");
+    g_signal_connect_swapped(back, "clicked", G_CALLBACK(show_list), self);
+    self->details_title = label_new("", "panel-title");
+    gtk_box_append(GTK_BOX(top), back);
+    gtk_box_append(GTK_BOX(top), self->details_title);
+    self->details = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(self->details), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(self->details, TRUE);
+    gtk_widget_set_size_request(self->details, -1, 360);
+    GtkWidget *port = box_new(GTK_ORIENTATION_VERTICAL, 10, NULL);
+    gtk_box_append(GTK_BOX(port), top);
+    gtk_box_append(GTK_BOX(port), self->details);
+
+    self->panels = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(self->panels),
+                                  GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
+    gtk_stack_add_named(GTK_STACK(self->panels), list, "list");
+    gtk_stack_add_named(GTK_STACK(self->panels), port, "details");
+    self->results_panel = box_new(GTK_ORIENTATION_VERTICAL, 0, "panel");
+    gtk_box_append(GTK_BOX(self->results_panel), self->panels);
     return self->results_panel;
 }
 
@@ -679,7 +912,8 @@ void scanner_page_set_narrow(ScannerPage *self, gboolean narrow)
         gtk_widget_add_css_class(GTK_WIDGET(self), "narrow");
     else
         gtk_widget_remove_css_class(GTK_WIDGET(self), "narrow");
-    gtk_widget_set_size_request(self->results_panel, narrow ? -1 : 370, -1);
+    gtk_widget_set_size_request(self->results_panel, narrow ? -1 : 460, -1);
+    gtk_column_view_column_set_visible(self->latency, !narrow); /* also in the details */
 }
 
 static void scanner_page_dispose(GObject *object)
@@ -687,6 +921,8 @@ static void scanner_page_dispose(GObject *object)
     ScannerPage *self = SCANNER_PAGE(object);
     g_clear_handle_id(&self->refresh_id, g_source_remove);
     g_clear_pointer(&self->job, job_free);
+    g_clear_pointer(&self->checker, checker_cancel);
+    g_clear_object(&self->shown);
     g_clear_object(&self->rows);
     G_OBJECT_CLASS(scanner_page_parent_class)->dispose(object);
 }
