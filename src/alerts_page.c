@@ -35,7 +35,7 @@ struct _AlertsPage {
     guint refresh_id, router_id;
 
     char *own_target; /* what our scanner is scanning, or NULL */
-    gint64 own_until; /* when that stops counting; 0 while the scan runs */
+    gint64 own_until; /* when that stops counting; 0 while it is at it */
 
     GMutex lock; /* the capture thread also uses the watch */
     AttackWatch *watch;
@@ -97,9 +97,16 @@ static void on_scan_started(AlertsPage *self, const char *address, guint first, 
     self->own_until = 0;
 }
 
-static void on_scan_finished(AlertsPage *self)
+static void on_ports_asked(AlertsPage *self)
 {
     self->own_until = g_get_monotonic_time() + OWN_SCAN_GRACE_S * G_USEC_PER_SEC;
+}
+
+static void on_scan_finished(AlertsPage *self, ScannerPage *scanner)
+{
+    /* Asking many open ports what they run looks like a scan too. */
+    if (!scanner_page_is_asking(scanner))
+        on_ports_asked(self);
 }
 
 void alerts_page_follow_scans(AlertsPage *self, ScannerPage *scanner)
@@ -107,6 +114,8 @@ void alerts_page_follow_scans(AlertsPage *self, ScannerPage *scanner)
     g_signal_connect_object(scanner, "scan-started", G_CALLBACK(on_scan_started), self,
                             G_CONNECT_SWAPPED);
     g_signal_connect_object(scanner, "scan-finished", G_CALLBACK(on_scan_finished), self,
+                            G_CONNECT_SWAPPED);
+    g_signal_connect_object(scanner, "ports-asked", G_CALLBACK(on_ports_asked), self,
                             G_CONNECT_SWAPPED);
 }
 

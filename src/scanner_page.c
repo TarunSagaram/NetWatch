@@ -173,6 +173,7 @@ struct _ScannerPage {
 
     Job *job;
     Checker *checker; /* runs after a scan; NULL before the first one */
+    guint asking;     /* ports being asked what they run */
     guint refresh_id;
     gint64 started_us;
     guint total;
@@ -180,7 +181,7 @@ struct _ScannerPage {
 };
 G_DEFINE_FINAL_TYPE(ScannerPage, scanner_page, ADW_TYPE_BIN)
 
-enum { SCAN_STARTED, SCAN_FINISHED, N_SIGNALS };
+enum { SCAN_STARTED, SCAN_FINISHED, PORTS_ASKED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static void G_GNUC_PRINTF(2, 3) set_text(GtkWidget *label, const char *format, ...)
@@ -223,6 +224,19 @@ static void get_range(ScannerPage *self, guint16 *first, guint16 *last)
     }
 }
 
+static void set_asking(ScannerPage *self, guint asking)
+{
+    gboolean ended = self->asking > 0 && asking == 0;
+    self->asking = asking;
+    if (ended)
+        g_signal_emit(self, signals[PORTS_ASKED], 0);
+}
+
+gboolean scanner_page_is_asking(ScannerPage *self)
+{
+    return self->asking > 0;
+}
+
 static void show_list(ScannerPage *self)
 {
     g_clear_object(&self->shown);
@@ -240,6 +254,7 @@ static void show_ready(ScannerPage *self)
 {
     guint16 first, last;
     g_clear_pointer(&self->checker, checker_cancel);
+    set_asking(self, 0);
     show_list(self);
     set_checks(self, "");
     get_range(self, &first, &last);
@@ -303,6 +318,7 @@ static void show_progress(ScannerPage *self)
         clean += row->check->state == CHECK_DONE;
     }
     clean -= flawed;
+    set_asking(self, asking);
 
     if (asking > 0)
         set_checks(self, "Asking each port what it runs…");
@@ -933,6 +949,9 @@ static void scanner_page_class_init(ScannerPageClass *klass)
     signals[SCAN_STARTED] =
         g_signal_new("scan-started", SCANNER_TYPE_PAGE, G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                      NULL, G_TYPE_NONE, 3, G_TYPE_STRING, G_TYPE_UINT, G_TYPE_UINT);
+    signals[PORTS_ASKED] =
+        g_signal_new("ports-asked", SCANNER_TYPE_PAGE, G_SIGNAL_RUN_LAST, 0, NULL, NULL,
+                     NULL, G_TYPE_NONE, 0);
     signals[SCAN_FINISHED] =
         g_signal_new("scan-finished", SCANNER_TYPE_PAGE, G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                      NULL, G_TYPE_NONE, 0);

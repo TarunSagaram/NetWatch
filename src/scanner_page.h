@@ -8,6 +8,9 @@
  *   "scan-finished" ()
  *       Follows every "scan-started", also after a stop or a failure, unless
  *       the page is destroyed first.
+ *   "ports-asked" ()
+ *       The open ports have been asked what they run, or that was cut short.
+ *       Only follows a "scan-finished" at which scanner_page_is_asking() is TRUE.
  */
 #ifndef SCANNER_PAGE_H
 #define SCANNER_PAGE_H
@@ -18,6 +21,10 @@
 G_DECLARE_FINAL_TYPE(ScannerPage, scanner_page, SCANNER, PAGE, AdwBin)
 
 GtkWidget *scanner_page_new(void);
+
+/* Whether it is connecting to the open ports of the last scan again, to ask what
+ * they run. */
+gboolean scanner_page_is_asking(ScannerPage *page);
 
 /* Stacks the form above the results, for narrow windows. */
 void scanner_page_set_narrow(ScannerPage *page, gboolean narrow);
