@@ -1,0 +1,16 @@
+@define-color window_bg_color #0a1c20;
+@define-color window_fg_color #dcefec;
+@define-color view_bg_color #10292e;
+@define-color view_fg_color #dcefec;
+@define-color headerbar_bg_color #0a1c20;
+@define-color headerbar_fg_color #dcefec;
+@define-color popover_bg_color #173940;
+@define-color popover_fg_color #dcefec;
+@define-color accent_color #ff8a63;
+@define-color signal_color #ff7548;
+@define-color panel_color #10292e;
+@define-color closed_color #2b6871;
+@define-color filtered_color #e2b043;
+@define-color tcp_color #7fded0;
+@define-color udp_color #ff8a63;
+@define-color arp_color #c3aef0;

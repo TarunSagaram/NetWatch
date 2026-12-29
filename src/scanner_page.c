@@ -1,5 +1,6 @@
 #include "scanner_page.h"
 
+#include "port_map.h"
 #include "scanner.h"
 
 #include <errno.h>
@@ -42,6 +43,7 @@ typedef struct {
     gboolean may_scan; /* set once "scan-started" has been emitted */
     GArray *found; /* OpenPort, not yet shown */
     unsigned counts[PORT_FAILED + 1];
+    guint8 states[65536]; /* PortState or PORT_PENDING, by port */
     char address[NI_MAXHOST];
     gboolean finished;
     char *error;
@@ -52,6 +54,7 @@ static void job_on_result(uint16_t port, PortState state, double latency_ms, voi
     Job *job = user;
     g_mutex_lock(&job->lock);
     job->counts[state]++;
+    job->states[port] = state;
     if (state == PORT_OPEN) {
         OpenPort open = { port, latency_ms };
         g_array_append_val(job->found, open);
@@ -92,6 +95,7 @@ static Job *job_start(const char *host, guint16 first, guint16 last, int timeout
 {
     Job *job = g_new0(Job, 1);
     job->host = g_strdup(host);
+    memset(job->states, PORT_PENDING, sizeof job->states);
     job->config.first_port = first;
     job->config.last_port = last;
     job->config.timeout_ms = timeout_ms;
@@ -126,15 +130,15 @@ static void job_free(Job *job)
 
 /* ---- The page ---- */
 
-enum { RANGE_COMMON, RANGE_ALL, RANGE_CUSTOM };
+enum { RANGE_COMMON, RANGE_ALL, RANGE_CUSTOM, N_RANGES };
 
 struct _ScannerPage {
     AdwBin parent;
 
-    GtkWidget *layout, *form_side;
-    GtkWidget *target, *range, *first, *last, *timeout;
-    GtkWidget *button;
-    GtkWidget *status, *progress;
+    GtkWidget *bar, *body, *map_panel, *results_panel;
+    GtkWidget *target, *segments, *ranges[N_RANGES], *options, *button;
+    GtkWidget *custom, *first, *last, *timeout;
+    GtkWidget *headline, *status, *map;
     GtkWidget *stat_open, *stat_closed, *stat_filtered, *stat_time;
     GtkWidget *results, *empty;
     GListStore *rows;
@@ -150,70 +154,123 @@ G_DEFINE_FINAL_TYPE(ScannerPage, scanner_page, ADW_TYPE_BIN)
 enum { SCAN_STARTED, SCAN_FINISHED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
-static void set_number(GtkWidget *label, unsigned value)
+static void G_GNUC_PRINTF(2, 3) set_text(GtkWidget *label, const char *format, ...)
 {
-    char *text = g_strdup_printf("%u", value);
+    va_list args;
+    va_start(args, format);
+    char *text = g_strdup_vprintf(format, args);
+    va_end(args);
     gtk_label_set_text(GTK_LABEL(label), text);
     g_free(text);
 }
 
-static void show_empty(ScannerPage *self, const char *icon, const char *title,
-                       const char *text)
+static void show_empty(ScannerPage *self, const char *text)
 {
-    AdwStatusPage *page = ADW_STATUS_PAGE(self->empty);
-    /* The description is markup, and it can contain what the user typed. */
-    char *escaped = g_markup_escape_text(text, -1);
-    adw_status_page_set_icon_name(page, icon);
-    adw_status_page_set_title(page, title);
-    adw_status_page_set_description(page, escaped);
-    g_free(escaped);
+    gtk_label_set_text(GTK_LABEL(self->empty), text);
     gtk_stack_set_visible_child_name(GTK_STACK(self->results), "empty");
+}
+
+static void show_headline(ScannerPage *self, guint open, const char *otherwise)
+{
+    if (open > 0) {
+        set_text(self->headline, "%'u open", open);
+        gtk_widget_add_css_class(self->headline, "found");
+    } else {
+        gtk_label_set_text(GTK_LABEL(self->headline), otherwise);
+        gtk_widget_remove_css_class(self->headline, "found");
+    }
+}
+
+static void get_range(ScannerPage *self, guint16 *first, guint16 *last)
+{
+    *first = 1;
+    *last = 1024;
+    if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->ranges[RANGE_ALL]))) {
+        *last = 65535;
+    } else if (gtk_toggle_button_get_active(
+                   GTK_TOGGLE_BUTTON(self->ranges[RANGE_CUSTOM]))) {
+        *first = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(self->first));
+        *last = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(self->last));
+    }
+}
+
+/* Puts the page back to "nothing scanned yet" for the chosen range. */
+static void show_ready(ScannerPage *self)
+{
+    guint16 first, last;
+    get_range(self, &first, &last);
+    port_map_reset(PORT_MAP(self->map), first, last);
+    g_list_store_remove_all(self->rows);
+    show_headline(self, 0, "Ready");
+    if (first == last)
+        set_text(self->status, "Port %u", first);
+    else
+        set_text(self->status, "%'u ports, from %u to %u", last - first + 1u, first, last);
+    GtkWidget *stats[] = { self->stat_open, self->stat_closed, self->stat_filtered,
+                           self->stat_time };
+    for (guint i = 0; i < G_N_ELEMENTS(stats); i++)
+        gtk_label_set_text(GTK_LABEL(stats[i]), "–");
+    show_empty(self, "Open ports will be listed here.");
 }
 
 static void set_running(ScannerPage *self, gboolean running)
 {
-    gtk_button_set_label(GTK_BUTTON(self->button), running ? "Stop" : "Start scan");
-    gtk_widget_remove_css_class(self->button,
-                                running ? "suggested-action" : "destructive-action");
-    gtk_widget_add_css_class(self->button,
-                             running ? "destructive-action" : "suggested-action");
+    gtk_button_set_label(GTK_BUTTON(self->button), running ? "Stop" : "Scan");
+    if (running)
+        gtk_widget_add_css_class(self->button, "stop");
+    else
+        gtk_widget_remove_css_class(self->button, "stop");
+    GtkWidget *inputs[] = { self->target, self->segments, self->options, self->custom };
+    for (guint i = 0; i < G_N_ELEMENTS(inputs); i++)
+        gtk_widget_set_sensitive(inputs[i], !running);
     gtk_widget_set_sensitive(self->button, TRUE);
-    gtk_widget_set_sensitive(self->form_side, !running);
 }
 
 static void finish(ScannerPage *self, unsigned done)
 {
     Job *job = g_steal_pointer(&self->job);
     gboolean stopped = atomic_load(&job->cancel) && done < self->total;
-    guint open = g_list_model_get_n_items(G_LIST_MODEL(self->rows));
+    unsigned open = job->counts[PORT_OPEN];
 
     if (job->error) {
-        gtk_label_set_text(GTK_LABEL(self->status), "Scan failed");
-        show_empty(self, "dialog-warning-symbolic", "Scan failed", job->error);
-    } else {
-        char *text = g_strdup_printf("%s %s · %u of %u ports checked",
-                                     stopped ? "Stopped" : "Finished", job->address,
-                                     done, self->total);
-        /* Ports we could not probe must not pass for closed ones. */
-        if (job->counts[PORT_FAILED] > 0) {
-            char *more = g_strdup_printf("%s, %u could not be tested", text,
-                                         job->counts[PORT_FAILED]);
-            g_free(text);
-            text = more;
-        }
-        gtk_label_set_text(GTK_LABEL(self->status), text);
-        g_free(text);
+        show_headline(self, 0, "Scan failed");
+        gtk_label_set_text(GTK_LABEL(self->status), job->error);
         if (open == 0)
-            show_empty(self, "security-high-symbolic",
-                       stopped ? "Scan stopped" : "No open ports",
-                       stopped ? "No open ports were found before it stopped."
-                               : "Nothing in this range accepted a connection.");
+            show_empty(self, "Nothing to list.");
+    } else {
+        show_headline(self, open, stopped ? "Stopped" : "None open");
+        /* Ports we could not probe must not pass for closed ones. */
+        char *failed = job->counts[PORT_FAILED] > 0
+            ? g_strdup_printf(", %'u could not be tested", job->counts[PORT_FAILED])
+            : g_strdup("");
+        set_text(self->status, "%s · %s%'u of %'u ports checked%s", job->address,
+                 stopped ? "stopped, " : "", done, self->total, failed);
+        g_free(failed);
+        if (open == 0)
+            show_empty(self, stopped ? "No open ports were found before the scan stopped."
+                                     : "No port in this range accepted a connection.");
     }
-    gtk_widget_set_visible(self->progress, FALSE);
     job_free(job);
     set_running(self, FALSE);
     if (self->announced)
         g_signal_emit(self, signals[SCAN_FINISHED], 0);
+}
+
+static void add_open_ports(ScannerPage *self, const GArray *found)
+{
+    GPtrArray *rows = g_ptr_array_new_with_free_func(g_object_unref);
+    for (guint i = 0; i < found->len; i++) {
+        const OpenPort *open = &g_array_index(found, OpenPort, i);
+        PortRow *row = g_object_new(PORT_TYPE_ROW, NULL);
+        row->port = open->port;
+        row->latency_ms = open->latency_ms;
+        scan_service_name(open->port, row->service, sizeof row->service);
+        g_ptr_array_add(rows, row);
+    }
+    g_list_store_splice(self->rows, g_list_model_get_n_items(G_LIST_MODEL(self->rows)), 0,
+                        rows->pdata, rows->len);
+    g_ptr_array_unref(rows);
+    gtk_stack_set_visible_child_name(GTK_STACK(self->results), "table");
 }
 
 static gboolean refresh(gpointer data)
@@ -228,6 +285,7 @@ static gboolean refresh(gpointer data)
     job->found = g_array_new(FALSE, FALSE, sizeof(OpenPort));
     memcpy(counts, job->counts, sizeof counts);
     memcpy(address, job->address, sizeof address);
+    port_map_update(PORT_MAP(self->map), job->states);
     gboolean finished = job->finished;
     g_mutex_unlock(&job->lock);
 
@@ -237,93 +295,63 @@ static gboolean refresh(gpointer data)
                       (guint)job->config.first_port, (guint)job->config.last_port);
         job_allow_scan(job);
     }
-
-    if (found->len > 0) {
-        GPtrArray *rows = g_ptr_array_new_with_free_func(g_object_unref);
-        for (guint i = 0; i < found->len; i++) {
-            OpenPort *open = &g_array_index(found, OpenPort, i);
-            PortRow *row = g_object_new(PORT_TYPE_ROW, NULL);
-            row->port = open->port;
-            row->latency_ms = open->latency_ms;
-            scan_service_name(open->port, row->service, sizeof row->service);
-            g_ptr_array_add(rows, row);
-        }
-        g_list_store_splice(self->rows,
-                            g_list_model_get_n_items(G_LIST_MODEL(self->rows)), 0,
-                            rows->pdata, rows->len);
-        g_ptr_array_unref(rows);
-        gtk_stack_set_visible_child_name(GTK_STACK(self->results), "table");
-    }
+    if (found->len > 0)
+        add_open_ports(self, found);
     g_array_unref(found);
 
     unsigned done = 0;
     for (int i = 0; i <= PORT_FAILED; i++)
         done += counts[i];
-    set_number(self->stat_open, counts[PORT_OPEN]);
-    set_number(self->stat_closed, counts[PORT_CLOSED]);
-    set_number(self->stat_filtered, counts[PORT_FILTERED]);
-    char *elapsed = g_strdup_printf("%.1f s",
-                                    (g_get_monotonic_time() - self->started_us) / 1e6);
-    gtk_label_set_text(GTK_LABEL(self->stat_time), elapsed);
-    g_free(elapsed);
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(self->progress),
-                                  (double)done / self->total);
+    set_text(self->stat_open, "%'u", counts[PORT_OPEN]);
+    set_text(self->stat_closed, "%'u", counts[PORT_CLOSED]);
+    set_text(self->stat_filtered, "%'u", counts[PORT_FILTERED]);
+    set_text(self->stat_time, "%.1f s",
+             (g_get_monotonic_time() - self->started_us) / 1e6);
 
     if (finished) {
         self->refresh_id = 0;
         finish(self, done);
         return G_SOURCE_REMOVE;
     }
-    if (address[0] && !atomic_load(&job->cancel)) {
-        char *text = g_strdup_printf("Scanning %s · %u of %u ports", address, done,
-                                     self->total);
-        gtk_label_set_text(GTK_LABEL(self->status), text);
-        g_free(text);
-    }
+    show_headline(self, counts[PORT_OPEN], "Scanning");
+    if (address[0] && !atomic_load(&job->cancel))
+        set_text(self->status, "%s · %'u of %'u ports checked", address, done, self->total);
     return G_SOURCE_CONTINUE;
 }
 
 static void start(ScannerPage *self)
 {
     char *host = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(self->target))));
-    guint16 first = 1, last = 1024;
-
-    switch (adw_combo_row_get_selected(ADW_COMBO_ROW(self->range))) {
-    case RANGE_ALL:
-        last = 65535;
-        break;
-    case RANGE_CUSTOM:
-        first = adw_spin_row_get_value(ADW_SPIN_ROW(self->first));
-        last = adw_spin_row_get_value(ADW_SPIN_ROW(self->last));
-        break;
-    }
+    guint16 first, last;
 
     if (host[0] == '\0') {
-        gtk_widget_add_css_class(self->target, "error");
+        show_ready(self);
+        gtk_label_set_text(GTK_LABEL(self->status), "Enter an IP address or hostname first.");
         gtk_widget_grab_focus(self->target);
         g_free(host);
         return;
     }
 
-    g_list_store_remove_all(self->rows);
+    /* Takes in a number that was typed but not confirmed with Enter. */
+    gtk_spin_button_update(GTK_SPIN_BUTTON(self->first));
+    gtk_spin_button_update(GTK_SPIN_BUTTON(self->last));
+    gtk_spin_button_update(GTK_SPIN_BUTTON(self->timeout));
+    get_range(self, &first, &last);
+    show_ready(self);
+    show_headline(self, 0, "Scanning");
+    gtk_label_set_text(GTK_LABEL(self->status), "Looking up the target…");
     self->total = last - first + 1;
     self->announced = FALSE;
     self->started_us = g_get_monotonic_time();
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(self->progress), 0);
-    gtk_widget_set_visible(self->progress, TRUE);
-    gtk_label_set_text(GTK_LABEL(self->status), "Looking up the target…");
-    show_empty(self, "system-search-symbolic", "Scanning",
-               "Open ports appear here as they are found.");
     set_running(self, TRUE);
     self->job = job_start(host, first, last,
-                          (int)adw_spin_row_get_value(ADW_SPIN_ROW(self->timeout)));
+                          gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(self->timeout)));
     self->refresh_id = g_timeout_add(REFRESH_MS, refresh, self);
     g_free(host);
 }
 
-static void on_button(GtkButton *button, ScannerPage *self)
+static void on_button(ScannerPage *self)
 {
-    (void)button;
     if (!self->job) {
         start(self);
         return;
@@ -333,40 +361,32 @@ static void on_button(GtkButton *button, ScannerPage *self)
     gtk_label_set_text(GTK_LABEL(self->status), "Stopping…");
 }
 
-static void on_target_activated(AdwEntryRow *row, ScannerPage *self)
+static void on_target_activated(ScannerPage *self)
 {
-    (void)row;
     if (!self->job)
         start(self);
 }
 
-static void on_target_changed(GtkEditable *editable, ScannerPage *self)
+static void on_range_toggled(GtkToggleButton *button, ScannerPage *self)
 {
-    (void)self;
-    gtk_widget_remove_css_class(GTK_WIDGET(editable), "error");
-}
-
-static void on_range_changed(ScannerPage *self)
-{
-    gboolean custom =
-        adw_combo_row_get_selected(ADW_COMBO_ROW(self->range)) == RANGE_CUSTOM;
-    gtk_widget_set_visible(self->first, custom);
-    gtk_widget_set_visible(self->last, custom);
+    if (!gtk_toggle_button_get_active(button))
+        return; /* the button that turns on reports the change */
+    gtk_revealer_set_reveal_child(GTK_REVEALER(self->custom),
+                                  GTK_WIDGET(button) == self->ranges[RANGE_CUSTOM]);
+    show_ready(self);
 }
 
 /* Keeps first <= last by moving the other end along. */
-static void on_first_changed(ScannerPage *self)
+static void on_custom_changed(GtkSpinButton *changed, ScannerPage *self)
 {
-    double first = adw_spin_row_get_value(ADW_SPIN_ROW(self->first));
-    if (adw_spin_row_get_value(ADW_SPIN_ROW(self->last)) < first)
-        adw_spin_row_set_value(ADW_SPIN_ROW(self->last), first);
-}
-
-static void on_last_changed(ScannerPage *self)
-{
-    double last = adw_spin_row_get_value(ADW_SPIN_ROW(self->last));
-    if (adw_spin_row_get_value(ADW_SPIN_ROW(self->first)) > last)
-        adw_spin_row_set_value(ADW_SPIN_ROW(self->first), last);
+    GtkSpinButton *first = GTK_SPIN_BUTTON(self->first), *last = GTK_SPIN_BUTTON(self->last);
+    if (gtk_spin_button_get_value(first) > gtk_spin_button_get_value(last)) {
+        /* Runs this handler again for the other end. */
+        gtk_spin_button_set_value(changed == first ? last : first,
+                                  gtk_spin_button_get_value(changed));
+        return;
+    }
+    show_ready(self);
 }
 
 /* ---- Results table ---- */
@@ -379,8 +399,8 @@ static void on_cell_setup(GtkSignalListItemFactory *f, GtkListItem *item, gpoint
     GtkWidget *label = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_margin_top(label, 6);
-    gtk_widget_set_margin_bottom(label, 6);
+    gtk_widget_set_margin_top(label, 4);
+    gtk_widget_set_margin_bottom(label, 4);
     if (GPOINTER_TO_INT(col) == COL_PORT)
         gtk_widget_add_css_class(label, "port");
     if (GPOINTER_TO_INT(col) == COL_LATENCY)
@@ -443,6 +463,7 @@ static GtkWidget *build_table(ScannerPage *self)
 {
     GtkWidget *view = gtk_column_view_new(NULL);
     GtkColumnView *cv = GTK_COLUMN_VIEW(view);
+    gtk_widget_add_css_class(view, "results");
     GtkSortListModel *sorted = gtk_sort_list_model_new(
         g_object_ref(G_LIST_MODEL(self->rows)),
         g_object_ref(gtk_column_view_get_sorter(cv)));
@@ -465,124 +486,200 @@ static GtkWidget *build_table(ScannerPage *self)
 
 /* ---- Layout ---- */
 
-static GtkWidget *add_stat(GtkWidget *box, const char *name, const char *color)
+static GtkWidget *box_new(GtkOrientation orientation, int spacing, const char *css_class)
 {
-    GtkWidget *cell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    GtkWidget *value = gtk_label_new("–");
-    GtkWidget *caption = gtk_label_new(name);
-    gtk_widget_add_css_class(value, "stat-value");
-    if (color)
-        gtk_widget_add_css_class(value, color);
-    gtk_widget_add_css_class(caption, "caption");
-    gtk_widget_add_css_class(caption, "dim-label");
-    gtk_widget_set_margin_top(cell, 10);
-    gtk_widget_set_margin_bottom(cell, 10);
-    gtk_box_append(GTK_BOX(cell), value);
-    gtk_box_append(GTK_BOX(cell), caption);
-    gtk_box_append(GTK_BOX(box), cell);
+    GtkWidget *box = gtk_box_new(orientation, spacing);
+    if (css_class)
+        gtk_widget_add_css_class(box, css_class);
+    return box;
+}
+
+static GtkWidget *label_new(const char *text, const char *css_class)
+{
+    GtkWidget *label = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    if (css_class)
+        gtk_widget_add_css_class(label, css_class);
+    return label;
+}
+
+static GtkWidget *add_number(GtkWidget *box, const char *name, double min, double max,
+                             double step, double value)
+{
+    GtkWidget *field = box_new(GTK_ORIENTATION_HORIZONTAL, 8, NULL);
+    GtkWidget *label = label_new(name, NULL);
+    GtkWidget *spin = gtk_spin_button_new_with_range(min, max, step);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(spin), GTK_ACCESSIBLE_RELATION_LABELLED_BY,
+                                   label, NULL, -1);
+    gtk_box_append(GTK_BOX(field), label);
+    gtk_box_append(GTK_BOX(field), spin);
+    gtk_box_append(GTK_BOX(box), field);
+    return spin;
+}
+
+static GtkWidget *build_command_bar(ScannerPage *self)
+{
+    const char *names[N_RANGES] = { "Common", "All ports", "Custom" };
+    const char *hints[N_RANGES] = { "Ports 1 to 1024", "Ports 1 to 65535",
+                                    "Choose the first and last port" };
+
+    self->bar = box_new(GTK_ORIENTATION_HORIZONTAL, 10, "command-bar");
+
+    self->target = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(self->target), "IP address or hostname");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(self->target),
+                                   GTK_ACCESSIBLE_PROPERTY_LABEL, "IP address or hostname", -1);
+    gtk_editable_set_text(GTK_EDITABLE(self->target), "127.0.0.1");
+    gtk_widget_set_hexpand(self->target, TRUE);
+    g_signal_connect_swapped(self->target, "activate", G_CALLBACK(on_target_activated), self);
+
+    self->segments = box_new(GTK_ORIENTATION_HORIZONTAL, 0, "segments");
+    for (int i = 0; i < N_RANGES; i++) {
+        GtkWidget *button = gtk_toggle_button_new_with_label(names[i]);
+        gtk_widget_set_tooltip_text(button, hints[i]);
+        gtk_widget_set_hexpand(button, TRUE);
+        if (i > 0)
+            gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(button),
+                                        GTK_TOGGLE_BUTTON(self->ranges[0]));
+        self->ranges[i] = button;
+        gtk_box_append(GTK_BOX(self->segments), button);
+    }
+    gtk_widget_set_hexpand(self->segments, FALSE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->ranges[RANGE_COMMON]), TRUE);
+
+    GtkWidget *settings = box_new(GTK_ORIENTATION_VERTICAL, 8, NULL);
+    self->timeout = add_number(settings, "Timeout per port (ms)", 100, 10000, 100,
+                               SCAN_DEFAULT_TIMEOUT_MS);
+    GtkWidget *popover = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(popover), settings);
+    self->options = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(self->options), "emblem-system-symbolic");
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(self->options), popover);
+    gtk_widget_add_css_class(gtk_widget_get_first_child(self->options), "options");
+    gtk_widget_add_css_class(self->options, "flat");
+    gtk_widget_set_tooltip_text(self->options, "Scan options");
+
+    self->button = gtk_button_new();
+    gtk_widget_add_css_class(self->button, "suggested-action");
+    gtk_widget_add_css_class(self->button, "run");
+    gtk_widget_set_hexpand(self->button, FALSE);
+    g_signal_connect_swapped(self->button, "clicked", G_CALLBACK(on_button), self);
+
+    GtkWidget *actions = box_new(GTK_ORIENTATION_HORIZONTAL, 10, NULL);
+    gtk_box_append(GTK_BOX(actions), self->segments);
+    gtk_box_append(GTK_BOX(actions), self->options);
+    gtk_box_append(GTK_BOX(self->bar), self->target);
+    gtk_box_append(GTK_BOX(self->bar), actions);
+    gtk_box_append(GTK_BOX(self->bar), self->button);
+
+    GtkWidget *range = box_new(GTK_ORIENTATION_HORIZONTAL, 18, NULL);
+    gtk_widget_set_halign(range, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(range, 12);
+    self->first = add_number(range, "From", 1, 65535, 1, 1);
+    self->last = add_number(range, "to", 1, 65535, 1, 1024);
+    self->custom = gtk_revealer_new();
+    gtk_revealer_set_child(GTK_REVEALER(self->custom), range);
+
+    GtkWidget *top = box_new(GTK_ORIENTATION_VERTICAL, 0, NULL);
+    gtk_box_append(GTK_BOX(top), self->bar);
+    gtk_box_append(GTK_BOX(top), self->custom);
+    return top;
+}
+
+static GtkWidget *add_stat(GtkWidget *flow, const char *name, const char *swatch)
+{
+    GtkWidget *stat = box_new(GTK_ORIENTATION_HORIZONTAL, 6, NULL);
+    if (swatch) {
+        GtkWidget *mark = box_new(GTK_ORIENTATION_HORIZONTAL, 0, "swatch");
+        gtk_widget_add_css_class(mark, swatch);
+        gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(stat), mark);
+    }
+    GtkWidget *value = label_new("–", "count");
+    gtk_box_append(GTK_BOX(stat), label_new(name, NULL));
+    gtk_box_append(GTK_BOX(stat), value);
+    gtk_flow_box_append(GTK_FLOW_BOX(flow), stat);
+    gtk_widget_set_focusable(gtk_widget_get_parent(stat), FALSE);
     return value;
 }
 
-static GtkWidget *build_form(ScannerPage *self)
+static GtkWidget *build_map_panel(ScannerPage *self)
 {
-    const char *ranges[] = { "Common (1–1024)", "All (1–65535)", "Custom", NULL };
-    GtkWidget *side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
-    GtkWidget *group = adw_preferences_group_new();
+    self->map_panel = box_new(GTK_ORIENTATION_VERTICAL, 4, "panel");
 
-    self->target = adw_entry_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->target), "IP address or hostname");
-    gtk_editable_set_text(GTK_EDITABLE(self->target), "127.0.0.1");
-    g_signal_connect(self->target, "entry-activated", G_CALLBACK(on_target_activated), self);
-    g_signal_connect(self->target, "changed", G_CALLBACK(on_target_changed), self);
+    self->headline = label_new("", "headline");
+    self->status = label_new("", "dim-label");
+    gtk_label_set_wrap(GTK_LABEL(self->status), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(self->status), PANGO_WRAP_WORD_CHAR);
 
-    GtkStringList *names = gtk_string_list_new(ranges);
-    self->range = adw_combo_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->range), "Ports");
-    adw_combo_row_set_model(ADW_COMBO_ROW(self->range), G_LIST_MODEL(names));
-    g_object_unref(names);
-    g_signal_connect_swapped(self->range, "notify::selected",
-                             G_CALLBACK(on_range_changed), self);
+    self->map = port_map_new();
+    gtk_widget_set_vexpand(self->map, TRUE);
+    gtk_widget_set_hexpand(self->map, TRUE);
+    gtk_widget_set_margin_top(self->map, 14);
+    gtk_widget_set_margin_bottom(self->map, 14);
+    gtk_widget_set_size_request(self->map, -1, 240);
 
-    self->first = adw_spin_row_new_with_range(1, 65535, 1);
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->first), "First port");
-    adw_spin_row_set_value(ADW_SPIN_ROW(self->first), 1);
-    self->last = adw_spin_row_new_with_range(1, 65535, 1);
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->last), "Last port");
-    adw_spin_row_set_value(ADW_SPIN_ROW(self->last), 1024);
-    g_signal_connect_swapped(self->first, "notify::value", G_CALLBACK(on_first_changed), self);
-    g_signal_connect_swapped(self->last, "notify::value", G_CALLBACK(on_last_changed), self);
-    on_range_changed(self);
+    GtkWidget *legend = gtk_flow_box_new(); /* wraps when narrow */
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(legend), GTK_SELECTION_NONE);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(legend), 3);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(legend), 14);
+    self->stat_open = add_stat(legend, "Open", "open");
+    self->stat_closed = add_stat(legend, "Closed", "closed");
+    self->stat_filtered = add_stat(legend, "Filtered", "filtered");
+    self->stat_time = label_new("–", "stat-value");
 
-    self->timeout = adw_spin_row_new_with_range(100, 10000, 100);
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->timeout), "Timeout (ms)");
-    adw_spin_row_set_value(ADW_SPIN_ROW(self->timeout), SCAN_DEFAULT_TIMEOUT_MS);
+    GtkWidget *top = box_new(GTK_ORIENTATION_HORIZONTAL, 10, NULL);
+    gtk_widget_set_hexpand(self->headline, TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(self->headline), PANGO_ELLIPSIZE_END);
+    gtk_box_append(GTK_BOX(top), self->headline);
+    gtk_box_append(GTK_BOX(top), self->stat_time);
 
-    GtkWidget *rows[] = { self->target, self->range, self->first, self->last, self->timeout };
-    for (guint i = 0; i < G_N_ELEMENTS(rows); i++)
-        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), rows[i]);
-    self->form_side = group;
-
-    self->button = gtk_button_new();
-    gtk_widget_add_css_class(self->button, "pill");
-    g_signal_connect(self->button, "clicked", G_CALLBACK(on_button), self);
-
-    GtkWidget *note = gtk_label_new("Only scan systems you own or have permission to test.");
-    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
-    gtk_label_set_justify(GTK_LABEL(note), GTK_JUSTIFY_CENTER);
-    gtk_widget_add_css_class(note, "caption");
-    gtk_widget_add_css_class(note, "dim-label");
-
-    gtk_box_append(GTK_BOX(side), group);
-    gtk_box_append(GTK_BOX(side), self->button);
-    gtk_box_append(GTK_BOX(side), note);
-    return side;
+    gtk_box_append(GTK_BOX(self->map_panel), top);
+    gtk_box_append(GTK_BOX(self->map_panel), self->status);
+    gtk_box_append(GTK_BOX(self->map_panel), self->map);
+    gtk_box_append(GTK_BOX(self->map_panel), legend);
+    return self->map_panel;
 }
 
-static GtkWidget *build_results(ScannerPage *self)
+static GtkWidget *build_results_panel(ScannerPage *self)
 {
-    GtkWidget *side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    self->results_panel = box_new(GTK_ORIENTATION_VERTICAL, 10, "panel");
 
-    GtkWidget *stats = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_box_set_homogeneous(GTK_BOX(stats), TRUE);
-    gtk_widget_add_css_class(stats, "card");
-    self->stat_open = add_stat(stats, "Open", "success");
-    self->stat_closed = add_stat(stats, "Closed", NULL);
-    self->stat_filtered = add_stat(stats, "Filtered", "warning");
-    self->stat_time = add_stat(stats, "Time", NULL);
+    self->empty = gtk_label_new(NULL);
+    gtk_label_set_wrap(GTK_LABEL(self->empty), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(self->empty), 0);
+    gtk_label_set_yalign(GTK_LABEL(self->empty), 0);
+    gtk_widget_add_css_class(self->empty, "dim-label");
 
-    self->status = gtk_label_new("Ready");
-    gtk_label_set_xalign(GTK_LABEL(self->status), 0);
-    gtk_label_set_ellipsize(GTK_LABEL(self->status), PANGO_ELLIPSIZE_END);
-    gtk_widget_add_css_class(self->status, "dim-label");
-    self->progress = gtk_progress_bar_new();
-    gtk_widget_set_visible(self->progress, FALSE);
-
-    self->empty = adw_status_page_new();
-    gtk_widget_add_css_class(self->empty, "compact");
     self->results = gtk_stack_new();
     gtk_stack_add_named(GTK_STACK(self->results), self->empty, "empty");
     gtk_stack_add_named(GTK_STACK(self->results), build_table(self), "table");
-    gtk_widget_add_css_class(self->results, "card");
-    gtk_widget_add_css_class(self->results, "results");
-    gtk_widget_set_overflow(self->results, GTK_OVERFLOW_HIDDEN);
     gtk_widget_set_vexpand(self->results, TRUE);
-    gtk_widget_set_size_request(self->results, -1, 220);
+    gtk_widget_set_size_request(self->results, -1, 260);
 
-    gtk_box_append(GTK_BOX(side), stats);
-    gtk_box_append(GTK_BOX(side), self->status);
-    gtk_box_append(GTK_BOX(side), self->progress);
-    gtk_box_append(GTK_BOX(side), self->results);
-    gtk_widget_set_hexpand(side, TRUE);
-    return side;
+    GtkWidget *note = label_new("Only scan systems you own or have permission to test.",
+                                "caption");
+    gtk_widget_add_css_class(note, "dim-label");
+    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+
+    gtk_box_append(GTK_BOX(self->results_panel), label_new("Open ports", "panel-title"));
+    gtk_box_append(GTK_BOX(self->results_panel), self->results);
+    gtk_box_append(GTK_BOX(self->results_panel), note);
+    return self->results_panel;
 }
 
 void scanner_page_set_narrow(ScannerPage *self, gboolean narrow)
 {
-    GtkWidget *form = gtk_widget_get_first_child(self->layout);
-    gtk_orientable_set_orientation(GTK_ORIENTABLE(self->layout),
-                                   narrow ? GTK_ORIENTATION_VERTICAL
-                                          : GTK_ORIENTATION_HORIZONTAL);
-    gtk_widget_set_size_request(form, narrow ? -1 : 350, -1);
+    GtkOrientation direction = narrow ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(self->bar), direction);
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(self->body), direction);
+    gtk_widget_set_hexpand(self->segments, narrow);
+    if (narrow)
+        gtk_widget_add_css_class(GTK_WIDGET(self), "narrow");
+    else
+        gtk_widget_remove_css_class(GTK_WIDGET(self), "narrow");
+    gtk_widget_set_size_request(self->results_panel, narrow ? -1 : 370, -1);
 }
 
 static void scanner_page_dispose(GObject *object)
@@ -608,23 +705,32 @@ static void scanner_page_class_init(ScannerPageClass *klass)
 static void scanner_page_init(ScannerPage *self)
 {
     self->rows = g_list_store_new(PORT_TYPE_ROW);
-    self->layout = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
-    gtk_widget_set_margin_top(self->layout, 12);
-    gtk_widget_set_margin_bottom(self->layout, 18);
-    gtk_widget_set_margin_start(self->layout, 18);
-    gtk_widget_set_margin_end(self->layout, 18);
-    gtk_box_append(GTK_BOX(self->layout), build_form(self));
-    gtk_box_append(GTK_BOX(self->layout), build_results(self));
+
+    self->body = box_new(GTK_ORIENTATION_HORIZONTAL, 14, NULL);
+    GtkWidget *content = box_new(GTK_ORIENTATION_VERTICAL, 14, NULL);
+    gtk_widget_set_margin_top(content, 4);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_box_append(GTK_BOX(content), build_command_bar(self));
+    gtk_box_append(GTK_BOX(self->body), build_map_panel(self));
+    gtk_box_append(GTK_BOX(self->body), build_results_panel(self));
+    gtk_box_append(GTK_BOX(content), self->body);
 
     GtkWidget *scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), self->layout);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), content);
     adw_bin_set_child(ADW_BIN(self), scroll);
 
+    /* Connected last: these handlers use widgets built above. */
+    for (int i = 0; i < N_RANGES; i++)
+        g_signal_connect(self->ranges[i], "toggled", G_CALLBACK(on_range_toggled), self);
+    g_signal_connect(self->first, "value-changed", G_CALLBACK(on_custom_changed), self);
+    g_signal_connect(self->last, "value-changed", G_CALLBACK(on_custom_changed), self);
+
     set_running(self, FALSE);
-    show_empty(self, "network-wired-symbolic", "Ready to scan",
-               "Pick a target and a port range, then start the scan.");
+    show_ready(self);
     scanner_page_set_narrow(self, FALSE);
 }
 

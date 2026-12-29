@@ -1,12 +1,6 @@
 #include "scanner_page.h"
 
-#define APP_ID "io.github.tarunsagaram.PortScanner"
-
-static const char CSS[] =
-    ".stat-value { font-size: 1.5em; font-weight: 800; font-feature-settings: 'tnum'; }"
-    ".port { font-weight: 700; font-feature-settings: 'tnum'; }"
-    ".latency { font-feature-settings: 'tnum'; }"
-    ".results { border-radius: 12px; }";
+#define APP_ID "io.github.tarunsagaram.NetWatch"
 
 static void on_narrow(AdwBreakpoint *bp, gpointer page)
 {
@@ -29,17 +23,10 @@ static void on_activate(GtkApplication *app, gpointer data)
         return;
     }
 
-    GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_string(css, CSS);
-    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-                                               GTK_STYLE_PROVIDER(css),
-                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(css);
-
     GtkWidget *window = adw_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(window), "Port Scanner");
-    gtk_window_set_default_size(GTK_WINDOW(window), 960, 640);
-    gtk_widget_set_size_request(window, 360, 480);
+    gtk_window_set_title(GTK_WINDOW(window), "NetWatch");
+    gtk_window_set_default_size(GTK_WINDOW(window), 1120, 720);
+    gtk_widget_set_size_request(window, 370, 480);
 
     /* Each tool is one page of this stack. */
     AdwViewStack *stack = ADW_VIEW_STACK(adw_view_stack_new());
@@ -53,7 +40,7 @@ static void on_activate(GtkApplication *app, gpointer data)
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(window), view);
 
     AdwBreakpoint *bp =
-        adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 720px"));
+        adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 820px"));
     g_signal_connect_object(bp, "apply", G_CALLBACK(on_narrow), scanner, 0);
     g_signal_connect_object(bp, "unapply", G_CALLBACK(on_wide), scanner, 0);
     adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window), bp);

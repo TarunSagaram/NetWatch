@@ -1,2 +1,3 @@
-/port-scanner
+/netwatch
 tests/test_scanner
+/src/resources.c

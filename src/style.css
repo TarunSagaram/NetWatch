@@ -1,0 +1,117 @@
+/* Light theme and all shared rules. style-dark.css only changes colors. */
+@define-color window_bg_color #e6eeec;
+@define-color window_fg_color #0b2b30;
+@define-color view_bg_color #f7faf9;
+@define-color view_fg_color #0b2b30;
+@define-color headerbar_bg_color #e6eeec;
+@define-color headerbar_fg_color #0b2b30;
+@define-color popover_bg_color #f7faf9;
+@define-color popover_fg_color #0b2b30;
+@define-color accent_bg_color #ff6b3d;
+@define-color accent_fg_color #0b2125;
+@define-color accent_color #b8350f;
+@define-color signal_color #d9421a;
+@define-color panel_color #f7faf9;
+@define-color closed_color #9cbebb;
+@define-color filtered_color #8a5f06;
+@define-color tcp_color #0b7272;
+@define-color udp_color #b8350f;
+@define-color arp_color #6a4fa3;
+
+/* A surface that holds one part of a page. */
+.panel {
+  background-color: @panel_color;
+  border-radius: 22px;
+  padding: 20px;
+}
+
+/* The bar at the top of a page: what to do, and the button that does it. */
+.command-bar {
+  background-color: @panel_color;
+  border-radius: 26px;
+  padding: 10px;
+}
+.command-bar entry {
+  background: none;
+  box-shadow: none;
+  outline: none;
+  border: none;
+  font-size: 1.45em;
+  font-weight: 700;
+  min-height: 48px;
+  padding: 0 14px;
+}
+.command-bar .run {
+  border-radius: 18px;
+  min-height: 48px;
+  padding: 0 30px;
+  font-size: 1.1em;
+  font-weight: 800;
+}
+.command-bar .run.stop {
+  background-color: @window_fg_color;
+  color: @window_bg_color;
+}
+.command-bar .options {
+  border-radius: 18px;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+}
+
+/* A row of toggle buttons where one is always on. */
+.segments {
+  background-color: alpha(@window_fg_color, 0.08);
+  border-radius: 18px;
+  padding: 4px;
+}
+.segments button {
+  background: none;
+  box-shadow: none;
+  border-radius: 14px;
+  min-height: 40px;
+  padding: 0 16px;
+  font-weight: 600;
+}
+/* Lets the page shrink to 360 px. */
+.narrow .segments button { padding: 0 6px; }
+.segments button:checked {
+  background-color: @window_fg_color;
+  color: @window_bg_color;
+}
+
+.headline {
+  font-size: 2.9em;
+  font-weight: 900;
+  letter-spacing: -0.03em;
+  font-feature-settings: "tnum";
+}
+.headline.found { color: @signal_color; }
+/* A large figure beside or below a headline */
+.stat-value { font-size: 1.5em; font-weight: 800; font-feature-settings: "tnum"; }
+.panel-title { font-size: 1.15em; font-weight: 800; }
+
+.count { font-weight: 800; font-feature-settings: "tnum"; }
+.swatch { min-width: 11px; min-height: 11px; border-radius: 4px; }
+.swatch.open { background-color: @accent_bg_color; }
+.swatch.closed { background-color: @closed_color; }
+.swatch.filtered { box-shadow: inset 0 0 0 2px @filtered_color; }
+
+/* Results tables */
+.results, .results > listview { background: none; }
+.results > header > button { padding: 6px 8px; }
+.results > listview > row { border-radius: 12px; }
+.port {
+  font-size: 1.5em;
+  font-weight: 800;
+  font-feature-settings: "tnum";
+}
+.latency { font-feature-settings: "tnum"; }
+
+/* Packet lists */
+.proto-tcp { color: @tcp_color; }
+.proto-udp { color: @udp_color; }
+.proto-icmp { color: @filtered_color; }
+.proto-arp { color: @arp_color; }
+.details { padding: 14px; }
+.hex { font-family: monospace; font-feature-settings: "tnum"; }

@@ -3,13 +3,16 @@ CFLAGS  ?= -O2 -g
 WARN     = -std=c11 -Wall -Wextra -Wshadow
 GUI_PKGS = libadwaita-1
 
-GUI_SRC  = src/main.c src/scanner_page.c src/scanner.c
+GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c src/scanner.c src/resources.c
 
-all: port-scanner
+all: netwatch
 
-port-scanner: $(GUI_SRC) $(wildcard src/*.h)
+netwatch: $(GUI_SRC) $(wildcard src/*.h)
 	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(GUI_SRC) -o $@ \
-	    $$(pkg-config --cflags --libs $(GUI_PKGS)) -pthread
+	    $$(pkg-config --cflags --libs $(GUI_PKGS)) -lm -pthread
+
+src/resources.c: src/resources.gresource.xml $(wildcard src/*.css)
+	glib-compile-resources --sourcedir=src --generate-source --target=$@ $<
 
 tests/test_scanner: tests/test_scanner.c src/scanner.c src/scanner.h
 	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE -fsanitize=address,undefined \
@@ -20,6 +23,6 @@ test: tests/test_scanner
 	./tests/test_scanner
 
 clean:
-	rm -f port-scanner tests/test_scanner
+	rm -f netwatch src/resources.c tests/test_scanner
 
 .PHONY: all test clean
