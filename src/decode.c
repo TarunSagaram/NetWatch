@@ -1,6 +1,6 @@
 #include "decode.h"
+#include "net.h"
 
-#include <arpa/inet.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>

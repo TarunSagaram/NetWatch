@@ -5,6 +5,9 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "../src/site_check.h"
 
@@ -163,12 +166,16 @@ static void test_judge(void)
 
 static gboolean run(const char *folder, const char *command)
 {
-    char *argv[] = {(char *)"/bin/sh", (char *)"-c", (char *)command, NULL};
+    char **argv = NULL;
     int status = -1;
-    return g_spawn_sync(folder, argv, NULL,
-                        G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL,
-                        NULL, &status, NULL) &&
-           g_spawn_check_wait_status(status, NULL);
+    gboolean done = g_shell_parse_argv(command, NULL, &argv, NULL) &&
+                    g_spawn_sync(folder, argv, NULL,
+                                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                                     G_SPAWN_STDERR_TO_DEV_NULL,
+                                 NULL, NULL, NULL, NULL, &status, NULL) &&
+                    g_spawn_check_wait_status(status, NULL);
+    g_strfreev(argv);
+    return done;
 }
 
 static guint16 free_port(void)
@@ -201,7 +208,11 @@ static SiteReport *check_server(const char *folder, const char *options)
             g_usleep(100000);
             report = site_check_run("127.0.0.1", port, NULL, &error);
         }
+#ifdef _WIN32
+        TerminateProcess(pid, 1);
+#else
         kill(pid, SIGKILL);
+#endif
         g_spawn_close_pid(pid);
     }
     if (!report) {

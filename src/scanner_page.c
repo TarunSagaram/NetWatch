@@ -9,7 +9,6 @@
 #include "table.h"
 
 #include <errno.h>
-#include <netdb.h>
 #include <string.h>
 
 /* How often the window picks up results from the scan thread. */

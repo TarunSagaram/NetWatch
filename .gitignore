@@ -16,3 +16,6 @@ tests/home_lab
 tests/test_site_watch
 tests/test_certificate
 tests/test_site_check
+/windows/build/
+tests/*.exe
+/windows/NetWatch/

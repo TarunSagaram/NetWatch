@@ -1,11 +1,10 @@
 #include "alerts_page.h"
 
-#include <arpa/inet.h>
-#include <ifaddrs.h>
 #include <string.h>
 
 #include "attack_watch.h"
 #include "capture.h"
+#include "lan.h"
 #include "router.h"
 #include "table.h"
 
@@ -53,35 +52,11 @@ static void on_packet(const CapturedPacket *packet, void *user)
 
 /* ---- Telling our own scans apart ---- */
 
-static gboolean is_this_computer(const char *address)
-{
-    struct ifaddrs *all, *a;
-    gboolean found = FALSE;
-
-    if (getifaddrs(&all) != 0)
-        return FALSE;
-    for (a = all; a && !found; a = a->ifa_next) {
-        char text[ADDR_LEN];
-        if (!a->ifa_addr)
-            continue;
-        if (a->ifa_addr->sa_family == AF_INET)
-            inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, text, sizeof text);
-        else if (a->ifa_addr->sa_family == AF_INET6)
-            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr, text,
-                      sizeof text);
-        else
-            continue;
-        found = strcmp(text, address) == 0;
-    }
-    freeifaddrs(all);
-    return found;
-}
-
 static gboolean is_own_scan(AlertsPage *self, const Alert *alert)
 {
     return alert->kind == ALERT_SCAN && self->own_target &&
            (self->own_until == 0 || g_get_monotonic_time() < self->own_until) &&
-           strcmp(alert->target, self->own_target) == 0 && is_this_computer(alert->source);
+           strcmp(alert->target, self->own_target) == 0 && lan_is_own_address(alert->source);
 }
 
 static void on_scan_started(AlertsPage *self, const char *address, guint first, guint last)
@@ -349,7 +324,7 @@ static void use_router(AlertsPage *self, const Router *router)
 }
 
 /* After moving to another network, the old router's identity means nothing. The
- * hardware address is not compared: Linux may already believe the impostor. */
+ * hardware address is not compared: the system may already believe the impostor. */
 static gboolean check_router(gpointer data)
 {
     AlertsPage *self = data;

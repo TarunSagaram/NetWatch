@@ -1,14 +1,15 @@
-/* Asks Linux which router this computer uses. No GTK and no libpcap. */
+/* Asks the system which router this computer uses. No GTK and no libpcap. */
 #ifndef ROUTER_H
 #define ROUTER_H
 
-#include <net/if.h>
 #include <stdbool.h>
 #include <stdint.h>
 
+#define ROUTER_DEVICE_LEN 40 /* Linux: a name like eth0. Windows: a GUID. */
+
 typedef struct {
     char address[46];
-    char device[IF_NAMESIZE];
+    char device[ROUTER_DEVICE_LEN];
     bool has_mac; /* false until this computer has talked to it */
     uint8_t mac[6];
 } Router;

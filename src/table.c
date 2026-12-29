@@ -79,6 +79,21 @@ void table_set_status(AdwStatusPage *page, const char *icon, const char *title, 
     g_free(escaped);
 }
 
+#ifdef _WIN32
+GtkWidget *table_permission_page(void)
+{
+    GtkWidget *page = adw_status_page_new();
+    gtk_widget_add_css_class(page, "compact");
+    table_set_status(ADW_STATUS_PAGE(page), "channel-secure-symbolic", "Capturing needs Npcap",
+                     "Windows can only read network traffic with the free Npcap driver. Install "
+                     "it, leave the option that restricts it to administrators off, and try "
+                     "again. The scanner works without it.");
+    GtkWidget *link = gtk_link_button_new_with_label("https://npcap.com/#download", "Get Npcap");
+    gtk_widget_set_halign(link, GTK_ALIGN_CENTER);
+    adw_status_page_set_child(ADW_STATUS_PAGE(page), link);
+    return page;
+}
+#else
 static void on_copy(GtkButton *button, gpointer command)
 {
     gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(button)), command);
@@ -119,3 +134,4 @@ GtkWidget *table_permission_page(void)
     g_free(program);
     return page;
 }
+#endif

@@ -10,7 +10,7 @@
 
 bool router_find(Router *router)
 {
-    char line[256], device[IF_NAMESIZE], address[46], mask[32];
+    char line[256], device[ROUTER_DEVICE_LEN], address[46], mask[32];
     unsigned best = 0;
     bool found = false;
 

@@ -1,18 +1,10 @@
 #include "scanner.h"
 
 #include <errno.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/resource.h>
-#include <time.h>
-#include <unistd.h>
 
-/* Descriptors left for the rest of the process (GUI, DNS, files). */
-#define RESERVED_FDS 64
 /* Longest wait before noticing a cancel request. */
 #define CANCEL_POLL_MS 50
 #define EVENT_BATCH 256
@@ -20,7 +12,7 @@
 #define START_BATCH 32
 
 typedef struct {
-    int fd; /* -1 when the slot is free */
+    NetSocket socket; /* NET_NO_SOCKET when the slot is free */
     uint16_t port;
     double started_ms;
     /* Active probes form a list ordered by start time. All share one timeout,
@@ -33,20 +25,16 @@ typedef struct {
     ScanResultFn on_result;
     void *user;
     ScanSummary summary;
-    int epoll_fd;
+    NetWaiter *waiter;
+    double try_ms;     /* how long one attempt may take */
+    uint16_t *retries; /* ports to try again, or NULL if once is enough */
+    int n_retries, next_retry;
     Probe *probes;
     int free_head, oldest, newest;
     int inflight, limit;
 } Scan;
 
 typedef enum { PROBE_DONE, PROBE_NO_RESOURCES, PROBE_NO_ROUTE } ProbeStart;
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
 
 static void report(Scan *scan, uint16_t port, PortState state, double latency_ms)
 {
@@ -75,42 +63,20 @@ static PortState state_from_errno(int err)
     }
 }
 
-/* When scanning localhost, the kernel can pick the scanned port as our own
- * source port. TCP then connects the socket to itself and a closed port looks
- * open. Both ends having the same address gives it away. */
-static bool is_self_connection(int fd)
+static PortState classify(NetSocket s, int err)
 {
-    struct sockaddr_storage local, peer;
-    socklen_t local_len = sizeof local, peer_len = sizeof peer;
-
-    if (getsockname(fd, (struct sockaddr *)&local, &local_len) != 0 ||
-        getpeername(fd, (struct sockaddr *)&peer, &peer_len) != 0 ||
-        local.ss_family != peer.ss_family)
-        return false;
-
-    if (local.ss_family == AF_INET) {
-        const struct sockaddr_in *a = (const void *)&local, *b = (const void *)&peer;
-        return a->sin_port == b->sin_port && a->sin_addr.s_addr == b->sin_addr.s_addr;
-    }
-    const struct sockaddr_in6 *a = (const void *)&local, *b = (const void *)&peer;
-    return a->sin6_port == b->sin6_port &&
-           IN6_ARE_ADDR_EQUAL(&a->sin6_addr, &b->sin6_addr);
-}
-
-static PortState classify(int fd, int err)
-{
-    if (err == 0 && is_self_connection(fd))
+    if (err == 0 && net_is_self_connection(s))
         return PORT_CLOSED;
     return state_from_errno(err);
 }
 
-static void probe_link(Scan *scan, int fd, uint16_t port, double started)
+static void probe_link(Scan *scan, NetSocket s, uint16_t port, double started)
 {
     int i = scan->free_head;
     Probe *p = &scan->probes[i];
 
     scan->free_head = p->next;
-    *p = (Probe){ .fd = fd, .port = port, .started_ms = started,
+    *p = (Probe){ .socket = s, .port = port, .started_ms = started,
                   .prev = scan->newest, .next = -1 };
     if (scan->newest >= 0)
         scan->probes[scan->newest].next = i;
@@ -124,7 +90,8 @@ static void probe_release(Scan *scan, int i)
 {
     Probe *p = &scan->probes[i];
 
-    close(p->fd); /* also removes it from epoll */
+    net_waiter_remove(scan->waiter, p->socket, i);
+    net_close(p->socket);
     if (p->prev >= 0)
         scan->probes[p->prev].next = p->next;
     else
@@ -133,16 +100,10 @@ static void probe_release(Scan *scan, int i)
         scan->probes[p->next].prev = p->prev;
     else
         scan->newest = p->prev;
-    p->fd = -1;
+    p->socket = NET_NO_SOCKET;
     p->next = scan->free_head;
     scan->free_head = i;
     scan->inflight--;
-}
-
-static bool is_resource_error(int err)
-{
-    return err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM ||
-           err == EADDRNOTAVAIL || err == EAGAIN;
 }
 
 static ProbeStart probe_start(Scan *scan, uint16_t port)
@@ -153,67 +114,49 @@ static ProbeStart probe_start(Scan *scan, uint16_t port)
     else
         ((struct sockaddr_in6 *)&addr)->sin6_port = htons(port);
 
-    int fd = socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        if (is_resource_error(errno))
-            return PROBE_NO_RESOURCES;
-        report(scan, port, PORT_FAILED, 0);
-        return PROBE_DONE;
-    }
-
-    /* Close with a reset, so a large scan does not leave thousands of our own
-     * ports in TIME_WAIT. */
-    struct linger reset = { .l_onoff = 1, .l_linger = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
-
-    double started = now_ms();
-    int err = connect(fd, (struct sockaddr *)&addr, scan->config->target.addr_len) == 0
-                  ? 0 : errno;
-
+    NetSocket s;
+    double started = net_now_ms();
+    int err = net_connect((struct sockaddr *)&addr, scan->config->target.addr_len, &s);
     if (err == EINPROGRESS) {
-        struct epoll_event ev = { .events = EPOLLOUT, .data.u32 = scan->free_head };
-        if (epoll_ctl(scan->epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0) {
-            probe_link(scan, fd, port, started);
+        err = net_waiter_add(scan->waiter, s, scan->free_head);
+        if (err == 0) {
+            probe_link(scan, s, port, started);
             return PROBE_DONE;
         }
-        err = errno;
     }
-    if (is_resource_error(err)) {
-        close(fd);
-        return PROBE_NO_RESOURCES;
-    }
-    /* Refused by our own routing table, so every port would fail the same. */
-    if (err == ENETUNREACH) {
-        close(fd);
-        return PROBE_NO_ROUTE;
-    }
-    report(scan, port, classify(fd, err), now_ms() - started);
-    close(fd);
-    return PROBE_DONE;
+    ProbeStart result = PROBE_DONE;
+    if (net_is_shortage(err))
+        result = PROBE_NO_RESOURCES;
+    else if (err == ENETUNREACH) /* our own routing table says so: true for every port */
+        result = PROBE_NO_ROUTE;
+    else
+        report(scan, port, s == NET_NO_SOCKET ? PORT_FAILED : classify(s, err),
+               net_now_ms() - started);
+    if (s != NET_NO_SOCKET)
+        net_close(s);
+    return result;
 }
 
-static void finish_ready(Scan *scan, const struct epoll_event *events, int count)
+static void finish_ready(Scan *scan, const int *slots, int count)
 {
     for (int n = 0; n < count; n++) {
-        int i = events[n].data.u32;
-        Probe *p = &scan->probes[i];
-        int err = 0;
-        socklen_t len = sizeof err;
-
-        if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
-            err = errno;
-        report(scan, p->port, classify(p->fd, err), now_ms() - p->started_ms);
-        probe_release(scan, i);
+        Probe *p = &scan->probes[slots[n]];
+        report(scan, p->port, classify(p->socket, net_connect_error(p->socket)),
+               net_now_ms() - p->started_ms);
+        probe_release(scan, slots[n]);
     }
 }
 
 static void expire_old(Scan *scan)
 {
-    double deadline = now_ms() - scan->config->timeout_ms;
+    double deadline = net_now_ms() - scan->try_ms;
 
     while (scan->oldest >= 0 && scan->probes[scan->oldest].started_ms <= deadline) {
         int i = scan->oldest;
-        report(scan, scan->probes[i].port, PORT_FILTERED, 0);
+        if (scan->retries && scan->next_retry == 0)
+            scan->retries[scan->n_retries++] = scan->probes[i].port;
+        else
+            report(scan, scan->probes[i].port, PORT_FILTERED, 0);
         probe_release(scan, i);
     }
 }
@@ -221,39 +164,34 @@ static void expire_old(Scan *scan)
 static int wait_ms(const Scan *scan)
 {
     double left = scan->probes[scan->oldest].started_ms +
-                  scan->config->timeout_ms - now_ms();
+                  scan->try_ms - net_now_ms();
     if (left <= 0)
         return 0;
     return left < CANCEL_POLL_MS ? (int)left + 1 : CANCEL_POLL_MS;
 }
 
-static int inflight_limit(int wanted, int ports)
+/* The next port to start, or -1. First the whole range, then the ports that did
+ * not answer. */
+static int next_port(const Scan *scan, int next)
 {
-    struct rlimit rl;
-    int limit = wanted > 0 ? wanted : SCAN_DEFAULT_INFLIGHT;
-
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        long room = (long)rl.rlim_cur - RESERVED_FDS;
-        if (room < limit)
-            limit = room > 0 ? (int)room : 1;
-    }
-    return limit < ports ? limit : ports;
+    if (next <= scan->config->last_port)
+        return next;
+    bool second_round = scan->next_retry > 0 || scan->inflight == 0;
+    return second_round && scan->next_retry < scan->n_retries ? scan->retries[scan->next_retry] : -1;
 }
 
 static int scan_loop(Scan *scan, const atomic_bool *cancel)
 {
-    struct epoll_event events[EVENT_BATCH];
-    int next = scan->config->first_port;
-    const int last = scan->config->last_port;
+    int ended[EVENT_BATCH];
+    int next = scan->config->first_port, port = next;
 
-    while (next <= last || scan->inflight > 0) {
+    while (port >= 0 || scan->inflight > 0) {
         /* Poll between small batches, so answers that are already in are
          * handled promptly. */
-        for (int n = 0; n < START_BATCH && next <= last &&
-                        scan->inflight < scan->limit; n++) {
+        for (int n = 0; n < START_BATCH && port >= 0 && scan->inflight < scan->limit; n++) {
             if (cancel && atomic_load(cancel))
                 return 0;
-            ProbeStart started = probe_start(scan, next);
+            ProbeStart started = probe_start(scan, (uint16_t)port);
             if (started == PROBE_NO_ROUTE)
                 return -ENETUNREACH;
             if (started == PROBE_NO_RESOURCES) {
@@ -262,23 +200,26 @@ static int scan_loop(Scan *scan, const atomic_bool *cancel)
                     scan->limit = scan->inflight;
                     break;
                 }
-                report(scan, next, PORT_FAILED, 0);
+                report(scan, (uint16_t)port, PORT_FAILED, 0);
             }
-            next++;
+            if (next <= scan->config->last_port)
+                next++;
+            else
+                scan->next_retry++;
+            port = next_port(scan, next);
         }
         if (cancel && atomic_load(cancel))
             return 0;
-        if (scan->inflight == 0)
-            continue;
-
-        bool can_start = next <= last && scan->inflight < scan->limit;
-        int ready = epoll_wait(scan->epoll_fd, events, EVENT_BATCH,
-                               can_start ? 0 : wait_ms(scan));
-        if (ready < 0 && errno != EINTR)
-            return -errno;
-        if (ready > 0)
-            finish_ready(scan, events, ready);
-        expire_old(scan);
+        if (scan->inflight > 0) {
+            bool can_start = port >= 0 && scan->inflight < scan->limit;
+            int ready = net_waiter_wait(scan->waiter, can_start ? 0 : wait_ms(scan), ended,
+                                        EVENT_BATCH);
+            if (ready < 0)
+                return ready;
+            finish_ready(scan, ended, ready);
+            expire_old(scan);
+        }
+        port = next_port(scan, next);
     }
     return 0;
 }
@@ -293,30 +234,36 @@ int scan_run(const ScanConfig *config, ScanResultFn on_result, void *user,
 
     Scan scan = { .config = config, .on_result = on_result, .user = user,
                   .oldest = -1, .newest = -1 };
-    double started = now_ms();
+    double started = net_now_ms();
     int rc;
 
-    scan.limit = inflight_limit(config->max_inflight,
-                                config->last_port - config->first_port + 1);
+    net_init();
+    const int ports = config->last_port - config->first_port + 1;
+    scan.limit = net_socket_limit(config->max_inflight > 0 ? config->max_inflight
+                                                           : SCAN_DEFAULT_INFLIGHT);
+    if (scan.limit > ports)
+        scan.limit = ports;
     const int slots = scan.limit;
+    scan.try_ms = (double)config->timeout_ms / NET_CONNECT_TRIES;
     scan.probes = malloc(slots * sizeof *scan.probes);
-    if (!scan.probes)
-        return -ENOMEM;
-    for (int i = 0; i < slots; i++)
-        scan.probes[i] = (Probe){ .fd = -1, .next = i + 1 < slots ? i + 1 : -1 };
-
-    scan.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (scan.epoll_fd < 0) {
-        rc = -errno;
-    } else {
+    scan.waiter = net_waiter_new(slots);
+    if (NET_CONNECT_TRIES > 1)
+        scan.retries = malloc(ports * sizeof *scan.retries);
+    if (scan.probes && scan.waiter && (scan.retries || NET_CONNECT_TRIES == 1)) {
+        for (int i = 0; i < slots; i++)
+            scan.probes[i] = (Probe){ .socket = NET_NO_SOCKET,
+                                      .next = i + 1 < slots ? i + 1 : -1 };
         rc = scan_loop(&scan, cancel);
         while (scan.oldest >= 0)
             probe_release(&scan, scan.oldest);
-        close(scan.epoll_fd);
+    } else {
+        rc = -ENOMEM;
     }
+    net_waiter_free(scan.waiter);
+    free(scan.retries);
     free(scan.probes);
 
-    scan.summary.seconds = (now_ms() - started) / 1000.0;
+    scan.summary.seconds = (net_now_ms() - started) / 1000.0;
     if (summary)
         *summary = scan.summary;
     return rc;
@@ -328,6 +275,7 @@ int scan_resolve(const char *host, ScanTarget *out)
                               .ai_flags = AI_ADDRCONFIG };
     struct addrinfo *found;
 
+    net_init();
     int rc = getaddrinfo(host, NULL, &hints, &found);
     if (rc != 0)
         return rc;
@@ -347,11 +295,18 @@ void scan_target_to_string(const ScanTarget *target, char *buf, size_t len)
 
 void scan_service_name(uint16_t port, char *buf, size_t len)
 {
-    struct servent entry, *found = NULL;
-    char storage[1024];
+    struct servent *found = NULL;
 
+#ifdef _WIN32
+    net_init();
+    found = getservbyport(htons(port), "tcp"); /* a copy for each thread */
+    if (found)
+#else
+    struct servent entry;
+    char storage[1024];
     if (getservbyport_r(htons(port), "tcp", &entry, storage, sizeof storage,
                         &found) == 0 && found)
+#endif
         snprintf(buf, len, "%s", found->s_name);
     else if (len > 0)
         buf[0] = '\0';

@@ -1,26 +1,43 @@
-#include "capture.h"
+#include "net.h" /* first, because Windows needs its socket header early */
 
-#include <pcap/pcap.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "capture_system.h"
+
 #define QUEUE_SIZE 8192
 #define SNAP_LENGTH 65535
 #define KERNEL_BUFFER (32 * 1024 * 1024) /* rides out the burst of a fast scan */
+#define SHARED_BUFFER (8 * 1024 * 1024)  /* the same, for each of several sources */
 #define READ_TIMEOUT_MS 100
+#define REOPEN_MS 2000
+
+/* One device that is read, each on its own thread. */
+typedef struct {
+    Capture *capture;
+    pcap_t *pcap; /* NULL while the device is gone. Replaced only under the lock. */
+    int link_type;
+    pthread_t thread;
+    unsigned long dropped; /* by devices that are closed now */
+    char name[CAPTURE_NAME_LEN];
+} Source;
 
 struct Capture {
-    pcap_t *pcap;
-    int link_type;
+    Source sources[CAPTURE_MAX_SOURCES]; /* more than one only on Windows */
+    int n, started;
+    char *filter;
     CaptureHandler handler;
     void *user;
-    pthread_t thread;
     atomic_bool stopping;
 
+    pthread_mutex_t handling; /* held while the handler runs */
+    struct timeval latest;
+
     pthread_mutex_t lock; /* guards everything below */
+    int reading;
     CapturedPacket *queue;
     size_t head, count;
     CaptureStats stats;
@@ -28,16 +45,32 @@ struct Capture {
     char error[CAPTURE_ERROR_LEN];
 };
 
+/* Several threads may bring packets a little out of order. The handler is
+ * promised one at a time, with times that don't run backwards. */
+static void call_handler(Capture *c, CapturedPacket *packet)
+{
+    pthread_mutex_lock(&c->handling);
+    if (c->n > 1) {
+        if (timercmp(&packet->time, &c->latest, <) &&
+            c->latest.tv_sec - packet->time.tv_sec < 2) /* or else the clock was set back */
+            packet->time = c->latest;
+        c->latest = packet->time;
+    }
+    c->handler(packet, c->user);
+    pthread_mutex_unlock(&c->handling);
+}
+
 static void on_packet(u_char *user, const struct pcap_pkthdr *header, const u_char *data)
 {
-    Capture *c = (Capture *)user;
+    Source *source = (Source *)user;
+    Capture *c = source->capture;
     CapturedPacket packet;
 
     packet.time = header->ts;
     packet.wire_length = header->len;
     packet.raw_length = header->caplen < CAPTURE_RAW_BYTES ? header->caplen : CAPTURE_RAW_BYTES;
     memcpy(packet.raw, data, packet.raw_length);
-    decode_packet(c->link_type, data, header->caplen, &packet.info);
+    decode_packet(source->link_type, data, header->caplen, &packet.info);
     packet.data = c->handler ? data : NULL;
 
     pthread_mutex_lock(&c->lock);
@@ -52,26 +85,11 @@ static void on_packet(u_char *user, const struct pcap_pkthdr *header, const u_ch
     }
     pthread_mutex_unlock(&c->lock);
     if (c->handler)
-        c->handler(&packet, c->user);
+        call_handler(c, &packet);
 }
 
-static void *capture_thread(void *arg)
-{
-    Capture *c = arg;
-    int result = 0;
-
-    while (!atomic_load(&c->stopping) && result >= 0)
-        result = pcap_dispatch(c->pcap, -1, on_packet, (u_char *)c);
-
-    pthread_mutex_lock(&c->lock);
-    c->finished = true;
-    if (result == PCAP_ERROR)
-        snprintf(c->error, sizeof c->error, "Capture stopped: %s", pcap_geterr(c->pcap));
-    pthread_mutex_unlock(&c->lock);
-    return NULL;
-}
-
-static CaptureResult open_device(const char *device, const char *filter, pcap_t **out, char *error)
+static CaptureResult open_device(const char *device, const char *filter, bool shared,
+                                 pcap_t **out, char *error)
 {
     char message[PCAP_ERRBUF_SIZE] = "";
     struct bpf_program program;
@@ -82,12 +100,16 @@ static CaptureResult open_device(const char *device, const char *filter, pcap_t 
         snprintf(error, CAPTURE_ERROR_LEN, "Could not open %s: %s", device, message);
         return CAPTURE_FAILED;
     }
-    pcap_set_snaplen(pcap, SNAP_LENGTH);
-    pcap_set_promisc(pcap, 1);
-    pcap_set_buffer_size(pcap, KERNEL_BUFFER);
-    pcap_set_timeout(pcap, READ_TIMEOUT_MS);
-
-    int status = pcap_activate(pcap);
+    /* Like "any" on Linux, shared devices are not promiscuous. */
+    int status = pcap_set_snaplen(pcap, SNAP_LENGTH);
+    if (status == 0)
+        status = pcap_set_promisc(pcap, !shared);
+    if (status == 0)
+        status = pcap_set_buffer_size(pcap, shared ? SHARED_BUFFER : KERNEL_BUFFER);
+    if (status == 0)
+        status = pcap_set_timeout(pcap, READ_TIMEOUT_MS);
+    if (status == 0)
+        status = pcap_activate(pcap);
     if (status < 0) {
         bool denied = status == PCAP_ERROR_PERM_DENIED ||
                       status == PCAP_ERROR_PROMISC_PERM_DENIED;
@@ -120,10 +142,110 @@ static CaptureResult open_device(const char *device, const char *filter, pcap_t 
     return CAPTURE_OK;
 }
 
-static void capture_free(Capture *c)
+static unsigned long dropped_by_kernel(Source *source)
 {
-    pcap_close(c->pcap);
+    struct pcap_stat kernel;
+    if (source->pcap && pcap_stats(source->pcap, &kernel) == 0)
+        return source->dropped + kernel.ps_drop;
+    return source->dropped;
+}
+
+/* When one of several devices goes away, such as Wi-Fi during sleep, waits for it
+ * to come back. Returns false if the capture is stopped first. */
+static bool reopen(Source *source)
+{
+    Capture *c = source->capture;
+    char ignored[CAPTURE_ERROR_LEN];
+    pcap_t *pcap = NULL;
+
+    pthread_mutex_lock(&c->lock);
+    source->dropped = dropped_by_kernel(source);
+    pcap_close(source->pcap);
+    source->pcap = NULL;
+    pthread_mutex_unlock(&c->lock);
+
+    while (!pcap) {
+        for (int ms = 0; ms < REOPEN_MS; ms += READ_TIMEOUT_MS) {
+            if (atomic_load(&c->stopping))
+                return false;
+            net_sleep_ms(READ_TIMEOUT_MS);
+        }
+        open_device(source->name, c->filter, true, &pcap, ignored);
+    }
+    pthread_mutex_lock(&c->lock);
+    source->pcap = pcap;
+    source->link_type = pcap_datalink(pcap);
+    pthread_mutex_unlock(&c->lock);
+    return true;
+}
+
+static void *capture_thread(void *arg)
+{
+    Source *source = arg;
+    Capture *c = source->capture;
+    int result = 0;
+
+    while (!atomic_load(&c->stopping)) {
+        result = pcap_dispatch(source->pcap, -1, on_packet, (u_char *)source);
+        if (result < 0 && (result != PCAP_ERROR || c->n == 1 || !reopen(source)))
+            break;
+    }
+
+    pthread_mutex_lock(&c->lock);
+    c->finished = --c->reading == 0;
+    if (result == PCAP_ERROR && source->pcap)
+        snprintf(c->error, sizeof c->error, "Capture stopped: %s", pcap_geterr(source->pcap));
+    pthread_mutex_unlock(&c->lock);
+    return NULL;
+}
+
+static CaptureResult open_sources(Capture *c, const char *device, char error[CAPTURE_ERROR_LEN])
+{
+    char names[CAPTURE_MAX_SOURCES][CAPTURE_NAME_LEN];
+    size_t found = capture_names(device, names, CAPTURE_MAX_SOURCES);
+    CaptureResult worst = CAPTURE_FAILED;
+
+    for (size_t i = 0; i < found; i++) {
+        char problem[CAPTURE_ERROR_LEN];
+        Source *source = &c->sources[c->n];
+        CaptureResult result = open_device(names[i], c->filter, found > 1, &source->pcap, problem);
+        if (result == CAPTURE_OK) {
+            source->capture = c;
+            source->link_type = pcap_datalink(source->pcap);
+            memcpy(source->name, names[i], sizeof source->name);
+            c->n++;
+            continue;
+        }
+        /* Of several devices, some can't be read. One is enough. */
+        memcpy(error, problem, CAPTURE_ERROR_LEN);
+        worst = result;
+        if (result == CAPTURE_BAD_FILTER)
+            return result;
+    }
+    if (c->n == 0)
+        return worst;
+    error[0] = '\0';
+    return CAPTURE_OK;
+}
+
+void capture_stop(Capture *c)
+{
+    if (!c)
+        return;
+    atomic_store(&c->stopping, true);
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < c->started; i++)
+        if (c->sources[i].pcap)
+            pcap_breakloop(c->sources[i].pcap);
+    pthread_mutex_unlock(&c->lock);
+    for (int i = 0; i < c->started; i++)
+        pthread_join(c->sources[i].thread, NULL);
+    for (int i = 0; i < c->n; i++)
+        if (c->sources[i].pcap)
+            pcap_close(c->sources[i].pcap);
     pthread_mutex_destroy(&c->lock);
+    pthread_mutex_destroy(&c->handling);
+    free(c->filter);
     free(c->queue);
     free(c);
 }
@@ -131,34 +253,45 @@ static void capture_free(Capture *c)
 CaptureResult capture_start(const char *device, const char *filter, CaptureHandler handler,
                             void *user, Capture **out, char error[CAPTURE_ERROR_LEN])
 {
-    pcap_t *pcap;
-
     *out = NULL;
     error[0] = '\0';
-    CaptureResult result = open_device(device, filter, &pcap, error);
-    if (result != CAPTURE_OK)
-        return result;
+    if (!capture_library_ready()) {
+        snprintf(error, CAPTURE_ERROR_LEN, "Capturing needs Npcap, which is not installed.");
+        return CAPTURE_NO_PERMISSION;
+    }
 
     Capture *c = calloc(1, sizeof *c);
-    CapturedPacket *queue = calloc(QUEUE_SIZE, sizeof *queue);
-    if (!c || !queue) {
-        free(c);
-        free(queue);
-        pcap_close(pcap);
+    if (!c) {
         snprintf(error, CAPTURE_ERROR_LEN, "Not enough memory to start capturing.");
         return CAPTURE_FAILED;
     }
-    c->pcap = pcap;
-    c->handler = handler;
-    c->user = user;
-    c->queue = queue;
-    c->link_type = pcap_datalink(pcap);
     atomic_init(&c->stopping, false);
     pthread_mutex_init(&c->lock, NULL);
-    if (pthread_create(&c->thread, NULL, capture_thread, c) != 0) {
-        capture_free(c);
-        snprintf(error, CAPTURE_ERROR_LEN, "Could not start the capture thread.");
+    pthread_mutex_init(&c->handling, NULL);
+    c->handler = handler;
+    c->user = user;
+    c->queue = calloc(QUEUE_SIZE, sizeof *c->queue);
+    c->filter = strdup(filter ? filter : "");
+    if (!c->queue || !c->filter) {
+        capture_stop(c);
+        snprintf(error, CAPTURE_ERROR_LEN, "Not enough memory to start capturing.");
         return CAPTURE_FAILED;
+    }
+
+    CaptureResult result = open_sources(c, device, error);
+    c->reading = c->n;
+    while (result == CAPTURE_OK && c->started < c->n) {
+        Source *source = &c->sources[c->started];
+        if (pthread_create(&source->thread, NULL, capture_thread, source) == 0) {
+            c->started++;
+        } else {
+            snprintf(error, CAPTURE_ERROR_LEN, "Could not start the capture thread.");
+            result = CAPTURE_FAILED;
+        }
+    }
+    if (result != CAPTURE_OK) {
+        capture_stop(c);
+        return result;
     }
     *out = c;
     return CAPTURE_OK;
@@ -178,13 +311,11 @@ size_t capture_drain(Capture *c, CapturedPacket *packets, size_t max)
 
 CaptureStats capture_stats(Capture *c)
 {
-    struct pcap_stat kernel;
-
     pthread_mutex_lock(&c->lock);
     CaptureStats stats = c->stats;
+    for (int i = 0; i < c->n; i++)
+        stats.dropped += dropped_by_kernel(&c->sources[i]);
     pthread_mutex_unlock(&c->lock);
-    if (pcap_stats(c->pcap, &kernel) == 0)
-        stats.dropped += kernel.ps_drop;
     return stats;
 }
 
@@ -195,38 +326,4 @@ bool capture_running(Capture *c, char error[CAPTURE_ERROR_LEN])
     memcpy(error, c->error, CAPTURE_ERROR_LEN);
     pthread_mutex_unlock(&c->lock);
     return running;
-}
-
-bool capture_list_devices(void (*add)(const char *name, void *user), void *user,
-                          char error[CAPTURE_ERROR_LEN])
-{
-    /* Not network interfaces, and in formats decode_packet() cannot read. */
-    static const char *const hidden[] = {"nflog", "nfqueue", "bluetooth", "usbmon", "dbus"};
-    char message[PCAP_ERRBUF_SIZE] = "";
-    pcap_if_t *devices = NULL;
-
-    error[0] = '\0';
-    if (pcap_findalldevs(&devices, message) != 0) {
-        snprintf(error, CAPTURE_ERROR_LEN, "Could not list the interfaces: %s", message);
-        return false;
-    }
-    for (pcap_if_t *d = devices; d; d = d->next) {
-        bool skip = false;
-        for (size_t i = 0; i < sizeof hidden / sizeof hidden[0]; i++)
-            skip |= strncmp(d->name, hidden[i], strlen(hidden[i])) == 0;
-        if (!skip)
-            add(d->name, user);
-    }
-    pcap_freealldevs(devices);
-    return true;
-}
-
-void capture_stop(Capture *c)
-{
-    if (!c)
-        return;
-    atomic_store(&c->stopping, true);
-    pcap_breakloop(c->pcap);
-    pthread_join(c->thread, NULL);
-    capture_free(c);
 }

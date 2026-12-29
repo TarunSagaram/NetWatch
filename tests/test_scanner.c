@@ -1,14 +1,17 @@
 /* Engine tests. They only touch 127.0.0.1 and ::1. */
 #include "../src/scanner.h"
+#ifdef _WIN32
+#include <iphlpapi.h>
+#endif
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 static int failures;
 #define CHECK(cond)                                                          \
@@ -47,7 +50,7 @@ static ScanConfig config_for(const char *host, int first, int last)
     return c;
 }
 
-static int listen_on(int family, int backlog, uint16_t *port)
+static NetSocket listen_on(int family, int backlog, uint16_t *port)
 {
     struct sockaddr_storage ss = { .ss_family = family };
     socklen_t len = family == AF_INET ? sizeof(struct sockaddr_in)
@@ -56,12 +59,12 @@ static int listen_on(int family, int backlog, uint16_t *port)
         ((struct sockaddr_in *)&ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     else
         ((struct sockaddr_in6 *)&ss)->sin6_addr = in6addr_loopback;
-    int fd = socket(family, SOCK_STREAM, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&ss, len) != 0 ||
+    NetSocket fd = socket(family, SOCK_STREAM, 0);
+    if (fd == NET_NO_SOCKET || bind(fd, (struct sockaddr *)&ss, len) != 0 ||
         listen(fd, backlog) != 0) {
-        if (fd >= 0)
-            close(fd);
-        return -1;
+        if (fd != NET_NO_SOCKET)
+            net_close(fd);
+        return NET_NO_SOCKET;
     }
     getsockname(fd, (struct sockaddr *)&ss, &len);
     *port = ntohs(((struct sockaddr_in *)&ss)->sin_port); /* same offset in v6 */
@@ -71,39 +74,63 @@ static int listen_on(int family, int backlog, uint16_t *port)
 static void test_open_and_closed(void)
 {
     uint16_t open_port, closed_port;
-    int a = listen_on(AF_INET, 16, &open_port);
-    int b = listen_on(AF_INET, 16, &closed_port);
-    close(b);
+    NetSocket a = listen_on(AF_INET, 16, &open_port);
+    NetSocket b = listen_on(AF_INET, 16, &closed_port);
+    net_close(b);
     ScanConfig c = config_for("127.0.0.1", open_port, open_port);
     CHECK(scan_run(&c, record, &rec, NULL, NULL) == 0);
     CHECK(rec.state[open_port] == PORT_OPEN);
     c = config_for("127.0.0.1", closed_port, closed_port);
     CHECK(scan_run(&c, record, &rec, NULL, NULL) == 0);
     CHECK(rec.seen[closed_port] == 1 && rec.state[closed_port] == PORT_CLOSED);
-    close(a);
+    net_close(a);
 }
+
+/* Whether another program on this computer listens on a port. */
+#ifdef _WIN32 /* programs can share a port there, so trying to use it says nothing */
+static bool listed(ULONG family, uint16_t port)
+{
+    static union { MIB_TCPTABLE_OWNER_PID v4; MIB_TCP6TABLE_OWNER_PID v6; char room[1 << 20]; } t;
+    DWORD size = sizeof t;
+    if (GetExtendedTcpTable(&t, &size, FALSE, family, TCP_TABLE_OWNER_PID_LISTENER, 0) != NO_ERROR)
+        return false;
+    for (DWORD i = 0; i < t.v4.dwNumEntries; i++)
+        if (ntohs((u_short)(family == AF_INET ? t.v4.table[i].dwLocalPort
+                                              : t.v6.table[i].dwLocalPort)) == port)
+            return true;
+    return false;
+}
+
+static bool really_open(uint16_t port)
+{
+    return listed(AF_INET, port) || listed(AF_INET6, port);
+}
+#else
+static bool really_open(uint16_t port)
+{
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(port),
+                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    NetSocket s = socket(AF_INET, SOCK_STREAM, 0);
+    bool taken = bind(s, (struct sockaddr *)&sa, sizeof sa) != 0;
+    net_close(s);
+    return taken;
+}
+#endif
 
 /* Every port reported exactly once, with no closed port reported as open
  * because the scanner connected to itself. */
 static void check_full_range(void)
 {
     uint16_t port;
-    int fd = listen_on(AF_INET, 16, &port);
+    NetSocket fd = listen_on(AF_INET, 16, &port);
     ScanSummary sum;
     ScanConfig c = config_for("127.0.0.1", 1, 65535);
     CHECK(scan_run(&c, record, &rec, NULL, &sum) == 0);
     int wrong = 0, false_open = 0;
     for (int p = 1; p <= 65535; p++) {
         wrong += rec.seen[p] != 1;
-        if (rec.state[p] == PORT_OPEN && p != port) {
-            /* Something else may really listen here: only a bindable port is
-             * proof of a false result. */
-            struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(p),
-                                      .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-            int s = socket(AF_INET, SOCK_STREAM, 0);
-            false_open += bind(s, (struct sockaddr *)&sa, sizeof sa) == 0;
-            close(s);
-        }
+        if (rec.state[p] == PORT_OPEN && p != port)
+            false_open += !really_open((uint16_t)p);
     }
     CHECK(wrong == 0);
     CHECK(false_open == 0);
@@ -111,7 +138,7 @@ static void check_full_range(void)
     CHECK(sum.failed == 0);
     CHECK(sum.open + sum.closed + sum.filtered == 65535);
     printf("  65535 ports in %.2f s\n", sum.seconds);
-    close(fd);
+    net_close(fd);
 }
 
 static void test_full_range(void)
@@ -120,6 +147,8 @@ static void test_full_range(void)
         check_full_range();
 }
 
+/* Windows has no such limit, and refuses instead of dropping when a queue is full. */
+#ifndef _WIN32
 static void test_low_fd_limit(void)
 {
     struct rlimit old, low;
@@ -144,7 +173,7 @@ static void test_low_fd_limit(void)
 static void test_filtered_times_out(void)
 {
     uint16_t port;
-    int fd = listen_on(AF_INET, 0, &port);
+    NetSocket fd = listen_on(AF_INET, 0, &port);
     struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(port),
                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     int fill[4];
@@ -161,8 +190,10 @@ static void test_filtered_times_out(void)
     CHECK(sum.seconds >= 0.29 && sum.seconds < 1.0);
     for (int i = 0; i < 4; i++)
         close(fill[i]);
-    close(fd);
+    net_close(fd);
 }
+
+#endif
 
 static void test_cancel(void)
 {
@@ -175,15 +206,15 @@ static void test_cancel(void)
 static void test_ipv6(void)
 {
     uint16_t port;
-    int fd = listen_on(AF_INET6, 16, &port);
-    if (fd < 0) {
+    NetSocket fd = listen_on(AF_INET6, 16, &port);
+    if (fd == NET_NO_SOCKET) {
         printf("  skipped: no IPv6 here\n");
         return;
     }
     ScanConfig c = config_for("::1", port, port);
     CHECK(scan_run(&c, record, &rec, NULL, NULL) == 0);
     CHECK(rec.state[port] == PORT_OPEN);
-    close(fd);
+    net_close(fd);
 }
 
 static void test_bad_input(void)
@@ -200,11 +231,14 @@ static void test_bad_input(void)
 
 int main(void)
 {
+    net_init();
     struct { const char *name; void (*run)(void); } tests[] = {
         { "open and closed ports", test_open_and_closed },
         { "full range, one result per port", test_full_range },
+#ifndef _WIN32
         { "low file descriptor limit", test_low_fd_limit },
         { "silent port times out as filtered", test_filtered_times_out },
+#endif
         { "cancel stops early", test_cancel },
         { "IPv6", test_ipv6 },
         { "bad input is rejected", test_bad_input },

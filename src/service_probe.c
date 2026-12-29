@@ -1,6 +1,5 @@
 #include "service_probe.h"
 
-#include <netinet/in.h>
 #include <string.h>
 
 /* Seconds. Many programs speak first; the others get a question after this. */

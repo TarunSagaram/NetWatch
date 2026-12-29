@@ -29,7 +29,7 @@ typedef enum { CAPTURE_OK, CAPTURE_NO_PERMISSION, CAPTURE_BAD_FILTER, CAPTURE_FA
 
 typedef struct Capture Capture;
 
-/* Runs on the capture thread for each packet. */
+/* Runs on a capture thread for each packet, one at a time. */
 typedef void (*CaptureHandler)(const CapturedPacket *packet, void *user);
 
 /* Starts capturing. filter is a pcap expression such as "tcp port 443", or NULL.

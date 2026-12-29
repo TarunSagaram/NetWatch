@@ -107,7 +107,7 @@ static uint32_t hash(uint32_t h, const char *text)
 static struct timeval to_timeval(int64_t time)
 {
     return (struct timeval){.tv_sec = (time_t)(time / SECOND),
-                            .tv_usec = (suseconds_t)(time % SECOND)};
+                            .tv_usec = (long)(time % SECOND)};
 }
 
 static int64_t to_time(struct timeval time)

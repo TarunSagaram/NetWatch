@@ -1,6 +1,6 @@
 # NetWatch
 
-A network security tool for Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, warns you when someone attacks this computer, and shows which websites it contacts and whether they are secure, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
+A network security tool for Windows and Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, warns you when someone attacks this computer, and shows which websites it contacts and whether they are secure, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
 ![A finished scan: a map of all ports, and the open ones with their software and number of known flaws](docs/screenshot-dark.png)
 
@@ -26,7 +26,7 @@ A network security tool for Linux, written in C. It scans for open ports and loo
 
 ### Scanner
 
-- **Quick scans.** One thread drives up to 512 non-blocking connections through `epoll`. All 65,535 ports of localhost take about half a second (`make test` prints the time on your machine).
+- **Quick scans.** One thread drives up to 512 non-blocking connections (`epoll` on Linux, `WSAPoll` on Windows). All 65,535 ports of localhost take about half a second on Linux and three seconds on Windows (`make test` prints the time on your machine).
 - **Open, closed or filtered.** Refused connections are told apart from ports that never answer, with an adjustable timeout.
 - **Live port map.** Every tile is a port, or a run of ports, and fills in as it is checked. Hover over one for details.
 - **Always responsive.** Results appear as they are found, and a scan can be stopped at any time.
@@ -54,12 +54,12 @@ This product uses the NVD API but is not endorsed or certified by the NVD.
 
 ### Network map
 
-- **Finds the devices on a network**, also ones that ignore every connection, by asking Linux which of them answered on the cable or Wi-Fi.
+- **Finds the devices on a network**, also ones that ignore every connection, by asking the system which of them answered on the cable or Wi-Fi.
 - **Names, makers and open ports.** Names come from your router, from the devices themselves over mDNS, or from Windows computers over NetBIOS. Makers come from the hardware address. 19 telling ports are checked on each device, which is few enough not to look like a port scan.
 - **One click to a full scan** of any device on the map.
 - **No special rights needed.**
 
-It covers IPv4 networks of up to 1,024 addresses. What kind of device something is, such as a printer, is a guess from its open ports. Behind another router, only devices that answer connections are found, and their makers can't be seen. That includes the home network when NetWatch runs in WSL, which has a small network of its own.
+It covers IPv4 networks of up to 1,024 addresses. What kind of device something is, such as a printer, is a guess from its open ports. Behind another router, only devices that answer connections are found, and their makers can't be seen. That includes the home network when the Linux version runs in WSL, which has a small network of its own. The Windows version sees it directly.
 
 ### Sniffer
 
@@ -95,6 +95,10 @@ Some names stay hidden: DNS sent over HTTPS or TLS, sites that use Encrypted Cli
 
 ## Build and run
 
+The same code builds on both systems.
+
+### Linux
+
 Needs Ubuntu 24.04, Debian 13, or another distribution with libadwaita 1.4 or newer.
 
 ```bash
@@ -111,15 +115,28 @@ sudo setcap cap_net_raw+ep ./netwatch
 
 Anyone who can run that copy can then capture traffic with it.
 
+### Windows
+
+Needs 64-bit Windows 10 or 11 and [MSYS2](https://www.msys2.org/). In its **UCRT64** shell:
+
+```bash
+pacman -S make mingw-w64-ucrt-x86_64-{gcc,pkgconf,libadwaita,glib-networking,libpcap}
+make package
+```
+
+This fills the folder `windows/NetWatch`. Open `NetWatch.exe` in it. The folder holds everything the app needs, so it can be moved, or copied to a computer without MSYS2.
+
+The sniffer, the alerts and the list of sites also need the free [Npcap](https://npcap.com/#download) driver, installed with its option to restrict it to administrators left off. Any program on the computer can then capture traffic. Everything else works without it.
+
 ## Tests
 
 ```bash
 make test
 ```
 
-The tests need no GUI libraries and no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS messages, HTTPS connections and certificates get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
+The tests need no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS messages, HTTPS connections and certificates get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. On Linux they run with AddressSanitizer and UndefinedBehaviorSanitizer.
 
-### Trying the attacks
+### Trying the attacks (Linux)
 
 ```bash
 make test-live   # plays each attack and checks that the right alert is raised
@@ -134,6 +151,7 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | File | Role |
 | --- | --- |
 | `src/scanner.c` | Scan engine. No GUI code. |
+| `src/net.c` | The socket calls that differ between systems, with `net_linux.c` and `net_windows.c`. |
 | `src/scanner_page.c` | The scanner screen. Runs the engine on a worker thread and collects results in batches. |
 | `src/port_map.c` | The live map widget. |
 | `src/service_probe.c` | Asks an open port what it runs, over plain TCP or TLS. |
@@ -143,15 +161,15 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/checker.c` | Runs those steps in the background after a scan. |
 | `src/flaw_view.c` | The details of one port. |
 | `src/discover.c` | Finds the devices on a network. No GUI code. |
-| `src/lan.c`, `src/names.c` | Ask Linux about the local network, and devices for their names. |
+| `src/lan.c`, `src/names.c` | Ask the system about the local network (`lan_linux.c`, `lan_windows.c`), and devices for their names. |
 | `src/map_page.c`, `src/network_map.c` | The map screen, and the picture on it. |
 | `src/report.c`, `src/report_pdf.c` | Rate a scan and write the report as a web page or a PDF. |
 | `src/report_button.c` | The menu that saves it. |
-| `src/capture.c` | Captures packets with libpcap on its own thread. No GUI code. |
+| `src/capture.c` | Captures packets with libpcap or Npcap on threads of its own. The devices come from `capture_linux.c` or `capture_windows.c`. No GUI code. |
 | `src/decode.c` | Turns raw bytes into addresses, ports and flags, checking every length. |
 | `src/scan_watch.c` | Works out each port's result from the packets seen. |
 | `src/attack_watch.c` | Spots attacks in the packets and words the alerts. No GUI code. |
-| `src/router.c` | Asks Linux which router this computer uses. |
+| `src/router_linux.c` | Asks Linux which router this computer uses. `lan_windows.c` does so on Windows. |
 | `src/alerts_page.c` | The alerts screen. |
 | `src/sniffer_page.c` | The sniffer screen, made of `packet_view.c` and `scan_view.c`. |
 | `src/websites_page.c` | The websites screen, made of `site_view.c` and `certificate_view.c`. |
@@ -161,12 +179,13 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/tls_probe.c` | Offers a server one kind of encryption at a time. |
 | `src/certificate.c` | Reads the dates, names, key and signature of a certificate. |
 | `src/style.css` | The look, with dark colors in `style-dark.css`. |
+| `windows/package.sh` | Gathers the Windows app and its libraries in one folder. |
 | `src/main.c` | Application window, which holds one page per tool. |
 
 Details the engine takes care of:
 
 - All probes share one timeout, so a list in start order gives the next one to expire without a timer per port.
-- When file descriptors run out, it lowers its concurrency and retries the port instead of skipping it.
+- When sockets run out, it lowers its concurrency and retries the port instead of skipping it.
 - On localhost, TCP can connect a socket to itself and make a closed port look open. The engine detects this.
 
 ## Responsible use

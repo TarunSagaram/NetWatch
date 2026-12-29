@@ -1,11 +1,15 @@
 /* Asks small fake servers what they run. Only touches 127.0.0.1. */
 #include "../src/service_probe.h"
 
-#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
+
+#include "../src/net.h"
+
+#ifdef _WIN32
+#define MSG_NOSIGNAL 0
+#define SHUT_RDWR SD_BOTH
+#endif
 
 static int failures;
 #define CHECK(cond)                                                          \
@@ -20,15 +24,15 @@ static int failures;
 typedef struct {
     const char *greeting;
     struct { const char *question, *answer; } replies[3];
-    int fd;
+    NetSocket fd;
     guint16 port;
 } Fake;
 
 static gpointer serve(gpointer data)
 {
     Fake *fake = data;
-    int client;
-    while ((client = accept(fake->fd, NULL, NULL)) >= 0) {
+    NetSocket client;
+    while ((client = accept(fake->fd, NULL, NULL)) != NET_NO_SOCKET) {
         char question[1024] = "";
         if (fake->greeting)
             send(client, fake->greeting, strlen(fake->greeting), MSG_NOSIGNAL);
@@ -37,7 +41,8 @@ static gpointer serve(gpointer data)
                 if (g_str_has_prefix(question, fake->replies[i].question))
                     send(client, fake->replies[i].answer, strlen(fake->replies[i].answer),
                          MSG_NOSIGNAL);
-        close(client);
+        shutdown(client, SHUT_RDWR);
+        net_close(client);
     }
     return NULL;
 }
@@ -56,9 +61,15 @@ static void probe_fake(Fake *fake, Service *service)
     ScanTarget target;
     CHECK(scan_resolve("127.0.0.1", &target) == 0);
     service_probe(&target, fake->port, "127.0.0.1", NULL, service);
-    shutdown(fake->fd, SHUT_RDWR); /* ends accept() */
+    /* End accept(). Linux wants the one, Windows the other. */
+    shutdown(fake->fd, SHUT_RDWR);
+#ifdef _WIN32
+    net_close(fake->fd);
     g_thread_join(thread);
-    close(fake->fd);
+#else
+    g_thread_join(thread);
+    net_close(fake->fd);
+#endif
 }
 
 static void expect(Fake fake, const char *shown)
@@ -116,6 +127,7 @@ static void test_cancelled(void)
 
 int main(void)
 {
+    net_init();
     struct { const char *name; void (*run)(void); } tests[] = {
         { "a server that speaks first", test_greeting },
         { "a web server", test_web },

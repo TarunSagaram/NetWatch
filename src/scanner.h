@@ -1,7 +1,7 @@
 /*
  * TCP connect() scan engine.
  *
- * One thread drives many non-blocking sockets through epoll, so the cost of a
+ * One thread drives many non-blocking sockets at once, so the cost of a
  * scan does not grow with a thread per port. The engine has no GUI dependency.
  */
 #ifndef SCANNER_H
@@ -11,7 +11,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/socket.h>
+
+#include "net.h"
 
 typedef enum {
     PORT_OPEN,     /* the handshake completed */
@@ -30,7 +31,7 @@ typedef struct {
     uint16_t first_port;
     uint16_t last_port;
     int timeout_ms;   /* how long one port may take to answer */
-    int max_inflight; /* sockets open at once; lowered to fit the fd limit */
+    int max_inflight; /* sockets open at once; lowered to fit the system's limit */
 } ScanConfig;
 
 typedef struct {

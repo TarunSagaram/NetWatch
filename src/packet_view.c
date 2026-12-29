@@ -82,7 +82,7 @@ struct _PacketView {
 
     GtkWidget *controls, *device, *filter, *button, *clear;
     GtkWidget *stack, *empty, *status;
-    GtkWidget *scroll, *details, *detail_title, *hex;
+    GtkWidget *table, *scroll, *details, *detail_title, *hex;
     GtkColumnViewColumn *time_column, *length_column;
     GListStore *rows;
     GtkSingleSelection *selection;
@@ -109,18 +109,12 @@ static void set_status(PacketView *self, CaptureStats stats, gboolean running)
     g_string_free(text, TRUE);
 }
 
-/* Following stops when the user scrolls up, and resumes at the bottom. */
+/* Following stops when the user scrolls up, and resumes at the bottom. The list may
+ * settle a row or two short of the bottom by itself, which does not count. */
 static void on_scrolled(GtkAdjustment *scroll, PacketView *self)
 {
     self->follow = gtk_adjustment_get_value(scroll) >=
-                   gtk_adjustment_get_upper(scroll) - gtk_adjustment_get_page_size(scroll) - 40;
-}
-
-/* The table's height is only known after layout, so scroll when it changes. */
-static void on_resized(GtkAdjustment *scroll, PacketView *self)
-{
-    if (self->follow)
-        gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
+                   gtk_adjustment_get_upper(scroll) - gtk_adjustment_get_page_size(scroll) - 120;
 }
 
 /* Moves waiting packets into the table. */
@@ -139,6 +133,7 @@ static void collect(PacketView *self)
     }
     if (added->len > 0) {
         GListModel *model = G_LIST_MODEL(self->rows);
+        gboolean follow = self->follow; /* changing the list can move it */
         guint skip = added->len > MAX_ROWS ? added->len - MAX_ROWS : 0;
         self->shown += added->len;
         g_list_store_splice(self->rows, g_list_model_get_n_items(model), 0,
@@ -146,6 +141,11 @@ static void collect(PacketView *self)
         guint total = g_list_model_get_n_items(model);
         if (total > MAX_ROWS)
             g_list_store_splice(self->rows, 0, total - MAX_ROWS, NULL, 0);
+        if (follow)
+            gtk_column_view_scroll_to(GTK_COLUMN_VIEW(self->table),
+                                      g_list_model_get_n_items(model) - 1, NULL,
+                                      GTK_LIST_SCROLL_NONE, NULL);
+        self->follow = follow;
         gtk_stack_set_visible_child_name(GTK_STACK(self->stack), "table");
         gtk_widget_set_sensitive(self->clear, TRUE);
     }
@@ -330,6 +330,7 @@ static GtkWidget *build_table(PacketView *self)
     GtkWidget *view = gtk_column_view_new(g_object_ref(GTK_SELECTION_MODEL(self->selection)));
     gtk_widget_add_css_class(view, "results");
     GtkColumnView *cv = GTK_COLUMN_VIEW(view);
+    self->table = view;
     self->time_column = table_add_column(cv, &time);
     table_add_column(cv, &source);
     table_add_column(cv, &destination);
@@ -346,7 +347,6 @@ static GtkWidget *build_table(PacketView *self)
     GtkAdjustment *scroll =
         gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scroll));
     g_signal_connect_object(scroll, "value-changed", G_CALLBACK(on_scrolled), self, 0);
-    g_signal_connect_object(scroll, "changed", G_CALLBACK(on_resized), self, 0);
     return self->scroll;
 }
 

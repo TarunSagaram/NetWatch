@@ -1,4 +1,5 @@
 #include "service.h"
+#include "compat.h"
 
 #include <ctype.h>
 #include <stdio.h>

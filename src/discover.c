@@ -1,23 +1,22 @@
 #include "discover.h"
 
 #include "names.h"
+#include "net.h"
 #include "router.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <netinet/in.h>
-#include <poll.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <time.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <unistd.h> /* gethostname() */
+#endif
 
 #define MAX_INFLIGHT 256
 #define CONNECT_MS 1200
 #define CANCEL_POLL_MS 50
-#define QUIET_MS 9000 /* how long Linux takes to give up on a device it once knew */
+#define QUIET_MS 9000 /* how long the system takes to give up on a device it once knew */
 #define NAMES_MS 1500 /* for each of two rounds */
 #define MAX_LANS 16
 
@@ -41,13 +40,6 @@ typedef struct {
     Device *devices;
     size_t n_devices;
 } Run;
-
-static double now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
 
 static bool cancelled(const Run *run)
 {
@@ -115,100 +107,117 @@ static Device *add_device(Run *run, uint32_t address)
 typedef enum { NO_ANSWER, REFUSED, ACCEPTED } Answer;
 typedef void (*AnswerFn)(Run *run, uint32_t address, uint16_t port, Answer answer);
 
-/* On this computer itself, TCP can connect a socket to itself. */
-static bool is_self_connection(int fd)
-{
-    struct sockaddr_in local, peer;
-    socklen_t local_len = sizeof local, peer_len = sizeof peer;
-    return getsockname(fd, (struct sockaddr *)&local, &local_len) == 0 &&
-           getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
-           local.sin_port == peer.sin_port && local.sin_addr.s_addr == peer.sin_addr.s_addr;
-}
-
-static Answer answer_from(int fd, int error)
+static Answer answer_from(NetSocket s, int error)
 {
     if (error == 0)
-        return is_self_connection(fd) ? REFUSED : ACCEPTED;
+        return net_is_self_connection(s) ? REFUSED : ACCEPTED;
     return error == ECONNREFUSED || error == ECONNRESET ? REFUSED : NO_ANSWER;
 }
 
-static bool is_shortage(int error)
-{
-    return error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM ||
-           error == EAGAIN || error == EADDRNOTAVAIL;
-}
+typedef struct {
+    NetSocket socket; /* NET_NO_SOCKET when the slot is free */
+    size_t which;     /* the number of this try, from 0 */
+    double started;
+} Try;
 
 /* Tries every port on every address, one port at a time so that no device gets
  * them all at once. */
-static int sweep(Run *run, const uint32_t *addresses, size_t n_addresses, const uint16_t *ports,
-                 size_t n_ports, AnswerFn on_answer)
+static int sweep_once(Run *run, const uint32_t *addresses, size_t n_addresses,
+                      const uint16_t *ports, size_t n_ports, AnswerFn on_answer, bool *answered,
+                      double wait)
 {
-    struct pollfd fds[MAX_INFLIGHT];
-    struct { uint32_t address; uint16_t port; double started; } tries[MAX_INFLIGHT];
-    size_t next = 0, total = n_addresses * n_ports, limit = MAX_INFLIGHT;
-    nfds_t inflight = 0;
-    int rc = 0;
+    Try tries[MAX_INFLIGHT];
+    int ended[MAX_INFLIGHT], free_slots[MAX_INFLIGHT], n_free = MAX_INFLIGHT;
+    size_t next = 0, total = n_addresses * n_ports;
+    int inflight = 0, limit = net_socket_limit(MAX_INFLIGHT), rc = 0;
+    NetWaiter *waiter = net_waiter_new(MAX_INFLIGHT);
 
+    if (!waiter)
+        return -ENOMEM;
+    for (int i = 0; i < MAX_INFLIGHT; i++) {
+        free_slots[i] = i;
+        tries[i].socket = NET_NO_SOCKET;
+    }
     while (!rc && !cancelled(run) && (next < total || inflight > 0)) {
         while (next < total && inflight < limit) {
-            uint32_t address = addresses[next % n_addresses];
-            uint16_t port = ports[next / n_addresses];
-            struct sockaddr_in to = socket_address(address, port);
-            int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-            struct linger reset = { .l_onoff = 1, .l_linger = 0 };
-            int error = 0;
-            if (fd >= 0)
-                setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
-            if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0)
-                error = errno;
-            if (error == EINPROGRESS) {
-                fds[inflight] = (struct pollfd){ .fd = fd, .events = POLLOUT };
-                tries[inflight].address = address;
-                tries[inflight].port = port;
-                tries[inflight++].started = now_ms();
+            if (answered[next]) {
                 next++;
                 continue;
             }
-            if (is_shortage(error) && inflight > 0) {
-                if (fd >= 0)
-                    close(fd);
+            uint32_t address = addresses[next % n_addresses];
+            uint16_t port = ports[next / n_addresses];
+            struct sockaddr_in to = socket_address(address, port);
+            NetSocket s;
+            int error = net_connect((struct sockaddr *)&to, sizeof to, &s);
+            if (error == EINPROGRESS) {
+                int slot = free_slots[n_free - 1];
+                error = net_waiter_add(waiter, s, slot);
+                if (!error) {
+                    n_free--;
+                    inflight++;
+                    tries[slot] = (Try){ .socket = s, .which = next++, .started = net_now_ms() };
+                    continue;
+                }
+            }
+            if (net_is_shortage(error) && inflight > 0) {
+                if (s != NET_NO_SOCKET)
+                    net_close(s);
                 limit = inflight; /* go on with what we have, and retry this one */
                 break;
             }
             if (error == ENETUNREACH)
                 rc = -error;
-            else if (fd >= 0)
-                on_answer(run, address, port, answer_from(fd, error));
-            if (fd >= 0)
-                close(fd);
+            else if (s != NET_NO_SOCKET) {
+                Answer answer = answer_from(s, error);
+                answered[next] = answer != NO_ANSWER;
+                on_answer(run, address, port, answer);
+            }
+            if (s != NET_NO_SOCKET)
+                net_close(s);
             next++;
             if (rc)
                 break;
         }
         if (rc || inflight == 0)
             continue;
-        if (poll(fds, inflight, CANCEL_POLL_MS) < 0 && errno != EINTR)
-            rc = -errno;
-        double deadline = now_ms() - CONNECT_MS;
-        for (nfds_t i = inflight; !rc && i-- > 0;) {
-            bool answered = fds[i].revents != 0;
-            if (!answered && tries[i].started > deadline)
+        int n = net_waiter_wait(waiter, CANCEL_POLL_MS, ended, MAX_INFLIGHT);
+        if (n < 0)
+            rc = n;
+        for (int i = 0; i < n; i++) {
+            Try *t = &tries[ended[i]];
+            Answer answer = answer_from(t->socket, net_connect_error(t->socket));
+            answered[t->which] = answer != NO_ANSWER;
+            on_answer(run, addresses[t->which % n_addresses], ports[t->which / n_addresses],
+                      answer);
+            t->started = -INFINITY;
+        }
+        double deadline = net_now_ms() - wait;
+        for (int i = 0; i < MAX_INFLIGHT; i++) {
+            if (tries[i].socket == NET_NO_SOCKET || tries[i].started > deadline)
                 continue;
-            if (answered) {
-                int error = 0;
-                socklen_t len = sizeof error;
-                if (getsockopt(fds[i].fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0)
-                    error = errno;
-                on_answer(run, tries[i].address, tries[i].port, answer_from(fds[i].fd, error));
-            }
-            close(fds[i].fd);
+            net_waiter_remove(waiter, tries[i].socket, i);
+            net_close(tries[i].socket);
+            tries[i].socket = NET_NO_SOCKET;
+            free_slots[n_free++] = i;
             inflight--;
-            fds[i] = fds[inflight];
-            tries[i] = tries[inflight];
         }
     }
-    while (inflight > 0)
-        close(fds[--inflight].fd);
+    for (int i = 0; i < MAX_INFLIGHT; i++)
+        if (tries[i].socket != NET_NO_SOCKET)
+            net_close(tries[i].socket);
+    net_waiter_free(waiter);
+    return rc;
+}
+
+static int sweep(Run *run, const uint32_t *addresses, size_t n_addresses, const uint16_t *ports,
+                 size_t n_ports, AnswerFn on_answer)
+{
+    bool *answered = calloc(n_addresses * n_ports + 1, sizeof *answered);
+    int rc = answered ? 0 : -ENOMEM;
+    for (int i = 0; i < NET_CONNECT_TRIES && !rc; i++)
+        rc = sweep_once(run, addresses, n_addresses, ports, n_ports, on_answer, answered,
+                        (double)CONNECT_MS / NET_CONNECT_TRIES);
+    free(answered);
     return rc;
 }
 
@@ -232,11 +241,11 @@ static void note_port(Run *run, uint32_t address, uint16_t port, Answer answer)
 
 /* ---- Devices that ignore connections ---- */
 
-/* An empty message makes Linux check that a device it remembers is still there. */
-static void nudge(int fd, uint32_t address)
+/* An empty message makes the system check that a device it remembers is still there. */
+static void nudge(NetSocket fd, uint32_t address)
 {
     struct sockaddr_in to = socket_address(address, 9);
-    sendto(fd, "", 0, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to);
+    net_send_to(fd, "", 0, &to);
 }
 
 /* Some routers and virtual networks answer for every address there is. */
@@ -249,13 +258,13 @@ static bool answers_for_everyone(const Neighbour *all, size_t n, const Neighbour
     return same > 3;
 }
 
-/* Waits until Linux has made up its mind about every neighbour. */
+/* Waits until the system has made up its mind about every neighbour. */
 static void add_neighbours(Run *run)
 {
     enum { MAX = 4 * LAN_MAX_ADDRESSES };
     Neighbour *all = malloc(MAX * sizeof *all);
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    double deadline = now_ms() + QUIET_MS;
+    NetSocket fd = net_udp();
+    double deadline = net_now_ms() + QUIET_MS;
     size_t n = 0;
 
     while (all && !cancelled(run)) {
@@ -266,14 +275,14 @@ static void add_neighbours(Run *run)
             if (all[i].address < run->range->first || all[i].address > run->range->last)
                 continue;
             waiting |= all[i].state == NEIGHBOUR_ASKING || all[i].state == NEIGHBOUR_OLD;
-            if (all[i].state == NEIGHBOUR_OLD && fd >= 0)
+            if (all[i].state == NEIGHBOUR_OLD && fd != NET_NO_SOCKET)
                 nudge(fd, all[i].address);
             all[kept++] = all[i];
         }
         n = kept;
-        if (!waiting || now_ms() > deadline)
+        if (!waiting || net_now_ms() > deadline)
             break;
-        poll(NULL, 0, 100);
+        net_sleep_ms(100);
     }
     for (size_t i = 0; i < n && !cancelled(run); i++) {
         Device *device = find_device(run, all[i].address);
@@ -289,8 +298,8 @@ static void add_neighbours(Run *run)
             device->has_mac = true;
         }
     }
-    if (fd >= 0)
-        close(fd);
+    if (fd != NET_NO_SOCKET)
+        net_close(fd);
     free(all);
 }
 
@@ -318,29 +327,15 @@ static void add_makers(Run *run)
 
 /* ---- Names ---- */
 
-static uint32_t name_server(void)
-{
-    char line[256], text[LAN_ADDRESS_LEN];
-    struct in_addr in;
-    uint32_t found = 0;
-    FILE *file = fopen("/etc/resolv.conf", "r");
-    while (file && !found && fgets(line, sizeof line, file))
-        if (sscanf(line, "nameserver %15s", text) == 1 && inet_pton(AF_INET, text, &in) == 1)
-            found = ntohl(in.s_addr);
-    if (file)
-        fclose(file);
-    return found;
-}
-
-static void ask_reverse(int fd, uint32_t about, uint32_t to_address, uint16_t to_port)
+static void ask_reverse(NetSocket fd, uint32_t about, uint32_t to_address, uint16_t to_port)
 {
     uint8_t packet[NAMES_PACKET];
     struct sockaddr_in to = socket_address(to_address, to_port);
     size_t len = names_ask_reverse(packet, (uint16_t)about, about);
-    sendto(fd, packet, len, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to);
+    net_send_to(fd, packet, len, &to);
 }
 
-static void ask_names(const Run *run, int fd, uint32_t server)
+static void ask_names(const Run *run, NetSocket fd, uint32_t server)
 {
     for (size_t i = 0; i < run->n_devices; i++) {
         const Device *device = &run->devices[i];
@@ -354,35 +349,33 @@ static void ask_names(const Run *run, int fd, uint32_t server)
         const LanInterface *lan = find_lan(run, device->address);
         if (lan) { /* mDNS: everyone hears the question, its subject answers */
             struct in_addr out = { .s_addr = htonl(lan->address) };
-            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &out, sizeof out);
+            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&out, sizeof out);
             ask_reverse(fd, device->address, 0xE00000FB, 5353); /* 224.0.0.251 */
         }
         uint8_t packet[NAMES_PACKET];
         struct sockaddr_in to = socket_address(device->address, 137);
         size_t len = names_ask_netbios(packet, (uint16_t)device->address);
-        sendto(fd, packet, len, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to);
+        net_send_to(fd, packet, len, &to);
     }
 }
 
-static void read_name_answer(Run *run, int fd, uint32_t server)
+static void read_name_answer(Run *run, NetSocket fd, uint32_t server)
 {
     uint8_t data[1500];
     char name[64];
     uint32_t about;
     struct sockaddr_in from;
-    socklen_t from_len = sizeof from;
-    ssize_t len = recvfrom(fd, data, sizeof data, MSG_DONTWAIT, (struct sockaddr *)&from,
-                           &from_len);
-    if (len <= 0)
+    size_t len = net_receive(fd, data, sizeof data, &from, CANCEL_POLL_MS);
+    if (len == 0)
         return;
     uint32_t sender = ntohl(from.sin_addr.s_addr);
     unsigned port = ntohs(from.sin_port);
     if (port == 137) {
-        if (!names_read_netbios(data, (size_t)len, name, sizeof name))
+        if (!names_read_netbios(data, len, name, sizeof name))
             return;
         about = sender;
     } else {
-        if (!names_read_reverse(data, (size_t)len, &about, name, sizeof name))
+        if (!names_read_reverse(data, len, &about, name, sizeof name))
             return;
         /* Only a name server may speak for another device. */
         bool trusted = port == 53 && (sender == server || sender == run->router);
@@ -398,9 +391,9 @@ static void read_name_answer(Run *run, int fd, uint32_t server)
 
 static void add_names(Run *run)
 {
-    uint32_t server = name_server();
+    uint32_t server = lan_name_server();
     size_t unnamed = 0;
-    int fd;
+    NetSocket fd;
 
     for (size_t i = 0; i < run->n_devices; i++) {
         Device *device = &run->devices[i];
@@ -410,18 +403,15 @@ static void add_names(Run *run)
         }
         unnamed += !device->name[0];
     }
-    if (unnamed == 0 || (fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)) < 0)
+    if (unnamed == 0 || (fd = net_udp()) == NET_NO_SOCKET)
         return;
     for (int round = 0; round < 2; round++) {
         ask_names(run, fd, server);
-        double deadline = now_ms() + NAMES_MS;
-        while (!cancelled(run) && now_ms() < deadline) {
-            struct pollfd wait = { .fd = fd, .events = POLLIN };
-            if (poll(&wait, 1, CANCEL_POLL_MS) > 0)
-                read_name_answer(run, fd, server);
-        }
+        double deadline = net_now_ms() + NAMES_MS;
+        while (!cancelled(run) && net_now_ms() < deadline)
+            read_name_answer(run, fd, server);
     }
-    close(fd);
+    net_close(fd);
 }
 
 /* ---- The whole search ---- */
@@ -433,6 +423,7 @@ int discover_run(const AddressRange *range, const DiscoverEvents *events,
     if (range->last < range->first || size > LAN_MAX_ADDRESSES)
         return -EINVAL;
 
+    net_init();
     Run run = { .range = range, .events = events, .cancel = cancel };
     Router router;
     struct in_addr in;

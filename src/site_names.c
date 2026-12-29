@@ -1,6 +1,6 @@
 #include "site_names.h"
+#include "net.h"
 
-#include <arpa/inet.h>
 #include <string.h>
 
 enum { DNS_A = 1, DNS_AAAA = 28, DNS_HTTPS = 65, DNS_INTERNET = 1, DNS_NO_SUCH_NAME = 3 };
