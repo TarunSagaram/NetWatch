@@ -15,6 +15,7 @@
 typedef struct {
     const uint8_t *p;
     size_t left;
+    const uint8_t *packet; /* where the whole packet starts */
 } Bytes;
 
 static bool skip(Bytes *b, size_t n)
@@ -29,6 +30,19 @@ static bool skip(Bytes *b, size_t n)
 static uint16_t be16(const uint8_t *p)
 {
     return (uint16_t)(p[0] << 8 | p[1]);
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+    return (uint32_t)be16(p) << 16 | be16(p + 2);
+}
+
+static void set_payload(Bytes b, size_t header, PacketInfo *out)
+{
+    if (!skip(&b, header))
+        return;
+    out->payload_offset = (uint32_t)(b.p - b.packet);
+    out->payload_length = (uint32_t)b.left;
 }
 
 static void summarize(PacketInfo *out, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -78,6 +92,9 @@ static void decode_tcp(Bytes b, PacketInfo *out)
     out->src_port = be16(b.p);
     out->dst_port = be16(b.p + 2);
     out->tcp_flags = b.p[13] & 0x3F;
+    out->tcp_seq = be32(b.p + 4);
+    if (b.p[12] >> 4 >= 5)
+        set_payload(b, (size_t)(b.p[12] >> 4) * 4, out);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         if (!(out->tcp_flags & names[i].bit))
             continue;
@@ -99,6 +116,7 @@ static void decode_udp(Bytes b, PacketInfo *out)
     out->has_ports = true;
     out->src_port = be16(b.p);
     out->dst_port = be16(b.p + 2);
+    set_payload(b, 8, out);
     summarize(out, "%u \xE2\x86\x92 %u", out->src_port, out->dst_port);
 }
 
@@ -313,7 +331,7 @@ bool decode_supports_link(int link_type)
 
 void decode_packet(int link_type, const uint8_t *data, size_t caplen, PacketInfo *out)
 {
-    Bytes b = {data, caplen};
+    Bytes b = {data, caplen, data};
     size_t header, type_at;
 
     memset(out, 0, sizeof *out);
