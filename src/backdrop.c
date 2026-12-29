@@ -5,9 +5,14 @@ struct _Backdrop {
     GtkWidget *child;
     /* The finished picture. It is only drawn again for another size or theme. */
     GskRenderNode *picture;
+    GdkTexture *blurred; /* the same picture as it looks through frosted glass */
     int width, height;
     gboolean dark;
 };
+/* The blurred picture is this many times smaller, which makes it soft and quick to draw. */
+#define SHRINK 4
+#define BLUR 4 /* in its own pixels */
+
 G_DEFINE_FINAL_TYPE(Backdrop, backdrop, GTK_TYPE_WIDGET)
 
 typedef struct {
@@ -111,16 +116,122 @@ static void draw_row(cairo_t *cr, const Scene *scene, gboolean near, int w, int 
     g_rand_free(random);
 }
 
-static GskRenderNode *draw_picture(int w, int h, gboolean dark)
+static void draw_city(cairo_t *cr, int w, int h, gboolean dark)
 {
     const Scene *scene = dark ? &NIGHT : &DAY;
-    GskRenderNode *node = gsk_cairo_node_new(&GRAPHENE_RECT_INIT(0, 0, w, h));
-    cairo_t *cr = gsk_cairo_node_get_draw_context(node);
     draw_sky(cr, scene, h);
     draw_row(cr, scene, FALSE, w, h);
     draw_row(cr, scene, TRUE, w, h);
+}
+
+static GskRenderNode *draw_picture(int w, int h, gboolean dark)
+{
+    GskRenderNode *node = gsk_cairo_node_new(&GRAPHENE_RECT_INIT(0, 0, w, h));
+    cairo_t *cr = gsk_cairo_node_get_draw_context(node);
+    draw_city(cr, w, h, dark);
     cairo_destroy(cr);
     return node;
+}
+
+/* Replaces each of the `count` pixels, `step` bytes apart, by the average of the ones
+ * around it. `line` has room for them. */
+static void blur_line(guchar *pixels, int count, int step, guchar *line)
+{
+    for (int i = 0; i < count; i++)
+        memcpy(line + i * 4, pixels + i * step, 4);
+    for (int channel = 0; channel < 4; channel++) {
+        int sum = 0;
+        for (int i = -BLUR; i <= BLUR; i++)
+            sum += line[CLAMP(i, 0, count - 1) * 4 + channel];
+        for (int i = 0; i < count; i++) {
+            pixels[i * step + channel] = sum / (2 * BLUR + 1);
+            sum += line[MIN(i + BLUR + 1, count - 1) * 4 + channel];
+            sum -= line[MAX(i - BLUR, 0) * 4 + channel];
+        }
+    }
+}
+
+static GdkTexture *draw_blurred(int width, int height, gboolean dark)
+{
+    int w = (width + SHRINK - 1) / SHRINK, h = (height + SHRINK - 1) / SHRINK;
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(surface);
+    cairo_scale(cr, (double)w / width, (double)h / height);
+    draw_city(cr, width, height, dark);
+    cairo_destroy(cr);
+    cairo_surface_flush(surface);
+
+    int stride = cairo_image_surface_get_stride(surface);
+    guchar *pixels = cairo_image_surface_get_data(surface);
+    guchar *line = g_malloc(4 * (gsize)MAX(w, h));
+    for (int pass = 0; pass < 3; pass++) { /* three averages come close to a real blur */
+        for (int y = 0; y < h; y++)
+            blur_line(pixels + y * stride, w, 4, line);
+        for (int x = 0; x < w; x++)
+            blur_line(pixels + x * 4, h, stride, line);
+    }
+    g_free(line);
+    GBytes *bytes = g_bytes_new(pixels, (gsize)stride * h);
+    GdkTexture *texture = gdk_memory_texture_new(w, h, GDK_MEMORY_DEFAULT, bytes, stride);
+    g_bytes_unref(bytes);
+    cairo_surface_destroy(surface);
+    return texture;
+}
+
+/* The background of one pane: a thin rim that catches the light at two corners and fades
+ * away in between, and inside it the blurred city. style.css adds the smoke on top. */
+static void draw_glass(Backdrop *self, GtkSnapshot *snapshot, GtkWidget *pane,
+                       const graphene_rect_t *bounds, float radius)
+{
+    graphene_rect_t all = GRAPHENE_RECT_INIT(0, 0, self->width, self->height), inside;
+    GskRoundedRect outline;
+    GdkRGBA color;
+    gtk_widget_get_color(pane, &color);
+    const float light[][2] = { { 0, 0.62 }, { 0.3, 0.2 }, { 0.6, 0.05 }, { 0.8, 0.12 }, { 1, 0.45 } };
+    GskColorStop rim[G_N_ELEMENTS(light)];
+    for (guint i = 0; i < G_N_ELEMENTS(light); i++) {
+        rim[i].offset = light[i][0];
+        rim[i].color = color;
+        rim[i].color.alpha = light[i][1] * (self->dark ? 1 : 0.5);
+    }
+
+    radius = MIN(radius, bounds->size.height / 2);
+    gsk_rounded_rect_init_from_rect(&outline, bounds, radius);
+    gtk_snapshot_push_rounded_clip(snapshot, &outline);
+    gtk_snapshot_append_linear_gradient(
+        snapshot, bounds, &bounds->origin,
+        &GRAPHENE_POINT_INIT(bounds->origin.x + bounds->size.width,
+                             bounds->origin.y + bounds->size.height),
+        rim, G_N_ELEMENTS(rim));
+    gtk_snapshot_pop(snapshot);
+
+    graphene_rect_inset_r(bounds, 1, 1, &inside);
+    gsk_rounded_rect_init_from_rect(&outline, &inside, MAX(radius - 1, 0));
+    gtk_snapshot_push_rounded_clip(snapshot, &outline);
+    gtk_snapshot_append_scaled_texture(snapshot, self->blurred, GSK_SCALING_FILTER_LINEAR, &all);
+    gtk_snapshot_pop(snapshot);
+}
+
+/* Finds the panes that can be seen, wherever they are scrolled to right now. */
+static void draw_panes(Backdrop *self, GtkSnapshot *snapshot, GtkWidget *widget)
+{
+    graphene_rect_t bounds;
+    if (!gtk_widget_get_mapped(widget) ||
+        !gtk_widget_compute_bounds(widget, GTK_WIDGET(self), &bounds))
+        return;
+    gboolean bar = gtk_widget_has_css_class(widget, "command-bar");
+    if (bar || gtk_widget_has_css_class(widget, "panel")) {
+        draw_glass(self, snapshot, widget, &bounds, bar ? 34 : 28);
+        return; /* there are no panes inside panes */
+    }
+    gboolean clips = gtk_widget_get_overflow(widget) == GTK_OVERFLOW_HIDDEN;
+    if (clips)
+        gtk_snapshot_push_clip(snapshot, &bounds);
+    for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
+         child = gtk_widget_get_next_sibling(child))
+        draw_panes(self, snapshot, child);
+    if (clips)
+        gtk_snapshot_pop(snapshot);
 }
 
 static void backdrop_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
@@ -132,12 +243,15 @@ static void backdrop_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
     if (w > 0 && h > 0) {
         if (!self->picture || w != self->width || h != self->height || dark != self->dark) {
             g_clear_pointer(&self->picture, gsk_render_node_unref);
+            g_clear_object(&self->blurred);
             self->picture = draw_picture(w, h, dark);
+            self->blurred = draw_blurred(w, h, dark);
             self->width = w;
             self->height = h;
             self->dark = dark;
         }
         gtk_snapshot_append_node(snapshot, self->picture);
+        draw_panes(self, snapshot, self->child);
     }
     GTK_WIDGET_CLASS(backdrop_parent_class)->snapshot(widget, snapshot);
 }
@@ -152,6 +266,7 @@ static void backdrop_dispose(GObject *object)
     Backdrop *self = BACK_DROP(object);
     g_clear_pointer(&self->child, gtk_widget_unparent);
     g_clear_pointer(&self->picture, gsk_render_node_unref);
+    g_clear_object(&self->blurred);
     G_OBJECT_CLASS(backdrop_parent_class)->dispose(object);
 }
 
