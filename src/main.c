@@ -1,7 +1,9 @@
 #include "alerts_page.h"
+#include "backdrop.h"
 #include "map_page.h"
 #include "scanner_page.h"
 #include "sniffer_page.h"
+#include "theme.h"
 #include "websites_page.h"
 
 #define APP_ID "io.github.tarunsagaram.NetWatch"
@@ -65,6 +67,7 @@ static void on_activate(GtkApplication *app, gpointer data)
         return;
     }
 
+    theme_load();
     GtkWidget *window = adw_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(window), "NetWatch");
     gtk_window_set_default_size(GTK_WINDOW(window), 1120, 720);
@@ -96,6 +99,7 @@ static void on_activate(GtkApplication *app, gpointer data)
                                         "web-browser-symbolic");
 
     GtkWidget *header = adw_header_bar_new();
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), theme_button_new());
     GtkWidget *switcher = adw_view_switcher_new();
     adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(switcher), stack);
     adw_view_switcher_set_policy(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_SWITCHER_POLICY_WIDE);
@@ -120,7 +124,7 @@ static void on_activate(GtkApplication *app, gpointer data)
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(view), header);
     adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(view), bar);
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(view), GTK_WIDGET(stack));
-    adw_application_window_set_content(ADW_APPLICATION_WINDOW(window), view);
+    adw_application_window_set_content(ADW_APPLICATION_WINDOW(window), backdrop_new(view));
 
     AdwBreakpoint *bp =
         adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 820px"));

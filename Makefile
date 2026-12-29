@@ -22,7 +22,7 @@ NET      = src/net.c src/net_$(SYSTEM).c
 SCANNER  = src/scanner.c $(NET)
 CAPTURE  = src/capture.c src/capture_$(SYSTEM).c src/decode.c
 
-GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c $(SCANNER) \
+GUI_SRC  = src/main.c src/backdrop.c src/theme.c src/scanner_page.c src/port_map.c $(SCANNER) \
            src/sniffer_page.c src/packet_view.c src/scan_view.c src/table.c \
            $(CAPTURE) src/scan_watch.c src/attack_watch.c src/rules.c \
            src/alerts_page.c src/rules_view.c src/checker.c src/flaw_view.c \

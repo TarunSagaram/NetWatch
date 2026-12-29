@@ -38,18 +38,18 @@ typedef struct {
 } Palette;
 
 static const Palette LIGHT = {
-    .pending = { 0.043, 0.169, 0.188, 0.32 },
-    .closed = { 0.612, 0.745, 0.733, 1 },
-    .fresh = { 0.043, 0.447, 0.447, 1 },
-    .open = { 0.941, 0.318, 0.165, 1 },
-    .filtered = { 0.647, 0.455, 0.047, 1 },
+    .pending = { 0.086, 0.106, 0.173, 0.28 },
+    .closed = { 0.702, 0.745, 0.839, 1 },
+    .fresh = { 0, 0.486, 0.569, 1 },
+    .open = { 0.690, 0.063, 0.314, 1 },
+    .filtered = { 0.435, 0.298, 0, 1 },
 };
 static const Palette DARK = {
-    .pending = { 0.80, 0.93, 0.91, 0.30 },
-    .closed = { 0.110, 0.306, 0.337, 1 },
-    .fresh = { 0.52, 0.91, 0.85, 1 },
-    .open = { 1.0, 0.42, 0.24, 1 },
-    .filtered = { 0.886, 0.690, 0.263, 1 },
+    .pending = { 0.91, 0.93, 0.97, 0.26 },
+    .closed = { 0.200, 0.243, 0.376, 1 },
+    .fresh = { 0.435, 0.902, 0.949, 1 },
+    .open = { 1, 0.416, 0.612, 1 },
+    .filtered = { 0.941, 0.765, 0.384, 1 },
 };
 
 /* Uses the largest tiles that fit the whole range. When even the smallest do
@@ -112,6 +112,17 @@ static void draw_square(cairo_t *cr, double cx, double cy, double size, double r
     cairo_close_path(cr);
 }
 
+static void draw_glow(cairo_t *cr, const GdkRGBA *color, double cx, double cy, double radius)
+{
+    cairo_pattern_t *glow = cairo_pattern_create_radial(cx, cy, 0, cx, cy, radius);
+    cairo_pattern_add_color_stop_rgba(glow, 0, color->red, color->green, color->blue, 0.5);
+    cairo_pattern_add_color_stop_rgba(glow, 1, color->red, color->green, color->blue, 0);
+    cairo_set_source(cr, glow);
+    cairo_arc(cr, cx, cy, radius, 0, 2 * G_PI);
+    cairo_fill(cr);
+    cairo_pattern_destroy(glow);
+}
+
 /* States differ in shape and size as well as color. */
 static void draw_tile(cairo_t *cr, const Palette *pal, const Tile *t, double cx,
                       double cy, double pitch, double age)
@@ -128,8 +139,9 @@ static void draw_tile(cairo_t *cr, const Palette *pal, const Tile *t, double cx,
             cairo_arc(cr, cx, cy, full * (0.6 + 1.6 * age), 0, 2 * G_PI);
             cairo_stroke(cr);
         }
+        draw_glow(cr, &pal->open, cx, cy, pitch * 1.2);
         gdk_cairo_set_source_rgba(cr, &pal->open);
-        draw_square(cr, cx, cy, full * (1 + 0.35 * pop), pitch * 0.24);
+        draw_square(cr, cx, cy, full * (1 + 0.35 * pop), pitch * 0.18);
         cairo_fill(cr);
     } else if (t->pending > 0 && t->closed + t->filtered + t->failed == 0) {
         gdk_cairo_set_source_rgba(cr, &pal->pending);
@@ -143,7 +155,7 @@ static void draw_tile(cairo_t *cr, const Palette *pal, const Tile *t, double cx,
     } else {
         GdkRGBA color = mix(&pal->fresh, &pal->closed, age);
         gdk_cairo_set_source_rgba(cr, &color);
-        draw_square(cr, cx, cy, full * (0.72 + 0.2 * (1 - age)), pitch * 0.2);
+        draw_square(cr, cx, cy, full * (0.72 + 0.2 * (1 - age)), pitch * 0.12);
         cairo_fill(cr);
     }
 }
@@ -168,9 +180,11 @@ static void port_map_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
     Grid g = layout(self);
     gint64 now = g_get_monotonic_time();
     gboolean animate = animations_enabled(self);
-    cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &GRAPHENE_RECT_INIT(0, 0, w, h));
+    float room = (float)ceil(g.pitch * 2); /* for the glow and ring of tiles at the edge */
+    cairo_t *cr = gtk_snapshot_append_cairo(
+        snapshot, &GRAPHENE_RECT_INIT(-room, -room, w + 2 * room, h + 2 * room));
 
-    /* Open ports go on top, because their ring overlaps the neighbours. */
+    /* Open ports go on top, because their glow and ring overlap the neighbours. */
     for (int pass = 0; pass < 2; pass++) {
         for (guint i = 0; i < g.tiles; i++) {
             Tile t = tile_at(self, &g, i);

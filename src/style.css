@@ -1,34 +1,54 @@
-/* Light theme and all shared rules. style-dark.css only changes colors. */
-@define-color window_bg_color #e6eeec;
-@define-color window_fg_color #0b2b30;
-@define-color view_bg_color #f7faf9;
-@define-color view_fg_color #0b2b30;
-@define-color headerbar_bg_color #e6eeec;
-@define-color headerbar_fg_color #0b2b30;
-@define-color popover_bg_color #f7faf9;
-@define-color popover_fg_color #0b2b30;
-@define-color accent_bg_color #ff6b3d;
-@define-color accent_fg_color #0b2125;
-@define-color accent_color #b8350f;
-@define-color signal_color #d9421a;
-@define-color panel_color #f7faf9;
-@define-color closed_color #9cbebb;
-@define-color filtered_color #8a5f06;
-@define-color tcp_color #0b7272;
-@define-color udp_color #b8350f;
-@define-color arp_color #6a4fa3;
+/* Light theme and all shared rules. style-dark.css only changes colors.
+ *
+ * The look is a quiet city at night, drawn by backdrop.c, behind clear panes of
+ * glass with thin edges. Neon is kept for two things: what you can start, and
+ * what needs attention. */
+@define-color window_bg_color #eef1f8;
+@define-color window_fg_color #161b2c;
+@define-color view_bg_color #f7f9fd;
+@define-color view_fg_color #161b2c;
+@define-color headerbar_bg_color #eef1f8;
+@define-color headerbar_fg_color #161b2c;
+@define-color popover_bg_color #f7f9fd;
+@define-color popover_fg_color #161b2c;
+@define-color accent_bg_color #007c91;
+@define-color accent_fg_color #ffffff;
+@define-color accent_color #00606f;
+@define-color signal_color #b01050;
+@define-color panel_color #eff2f9;
+@define-color closed_color #b3bed6;
+@define-color filtered_color #6f4c00;
+@define-color tcp_color #00606f;
+@define-color udp_color #b01050;
+@define-color arp_color #5638b8;
+@define-color node_color #ffffff;
+/* A clear pane, and the thin line around it */
+@define-color glass_color rgba(255, 255, 255, 0.42);
+@define-color edge_color rgba(40, 60, 110, 0.18);
 
-/* A surface that holds one part of a page. */
+headerbar { background: none; box-shadow: none; }
+viewswitcherbar > actionbar > revealer > box {
+  background-color: alpha(@window_bg_color, 0.85);
+  box-shadow: inset 0 1px 0 0 @edge_color;
+}
+viewswitcher > button { border-radius: 10px; }
+viewswitcher > button:checked { background-color: alpha(@window_fg_color, 0.08); color: @accent_color; }
+.dim-label { opacity: 0.78; }
+popover > contents { box-shadow: inset 0 0 0 1px @edge_color, 0 4px 14px 0 rgba(0, 0, 0, 0.2); border: none; border-radius: 16px; }
+
+/* A pane that holds one part of a page. */
 .panel {
-  background-color: @panel_color;
-  border-radius: 22px;
+  background-color: @glass_color;
+  box-shadow: inset 0 0 0 1px @edge_color;
+  border-radius: 18px;
   padding: 20px;
 }
 
 /* The bar at the top of a page: what to do, and the button that does it. */
 .command-bar {
-  background-color: @panel_color;
-  border-radius: 26px;
+  background-color: @glass_color;
+  box-shadow: inset 0 0 0 1px @edge_color;
+  border-radius: 18px;
   padding: 10px;
 }
 .command-bar entry {
@@ -36,82 +56,109 @@
   box-shadow: none;
   outline: none;
   border: none;
-  font-size: 1.45em;
-  font-weight: 700;
+  font-size: 1.35em;
+  font-weight: 500;
   min-height: 48px;
   padding: 0 14px;
 }
-.command-bar .run {
-  border-radius: 18px;
+.command-bar entry placeholder { color: alpha(@window_fg_color, 0.7); opacity: 1; }
+
+/* Clear buttons with a thin edge */
+.command-bar .run, .command-bar .listen, .command-bar .options > button,
+.command-bar button.options, .command-bar dropdown > button, .command-bar .rule-menu > button {
+  border-radius: 12px;
   min-height: 48px;
+}
+.command-bar .listen, .command-bar .options > button, .command-bar button.options,
+.command-bar dropdown > button, .command-bar .rule-menu > button,
+.panel menubutton > button.text-button, .pill {
+  background-color: alpha(@window_fg_color, 0.04);
+  box-shadow: inset 0 0 0 1px @edge_color;
+}
+.command-bar .listen:hover, .command-bar .options > button:hover,
+.command-bar button.options:hover, .command-bar dropdown > button:hover,
+.command-bar .rule-menu > button:hover, .panel menubutton > button.text-button:hover,
+.pill:hover { background-color: alpha(@window_fg_color, 0.1); }
+.command-bar .listen:active, .command-bar .options > button:active,
+.command-bar button.options:active, .command-bar dropdown > button:active,
+.command-bar .rule-menu > button:active, .panel menubutton > button.text-button:active,
+.pill:active { background-color: alpha(@window_fg_color, 0.16); }
+.panel menubutton > button.text-button, .pill { border-radius: 10px; font-weight: 600; }
+
+/* Neon: the main button of a page, which turns pink while it can stop something. */
+.command-bar .run {
+  background-color: alpha(@accent_bg_color, 0.12);
+  color: @accent_color;
+  box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.75), 0 0 12px 0 alpha(@accent_bg_color, 0.18);
   padding: 0 30px;
   font-size: 1.1em;
-  font-weight: 800;
+  font-weight: 600;
 }
+.command-bar .run:hover { background-color: alpha(@accent_bg_color, 0.22); }
+.command-bar .run:active { background-color: alpha(@accent_bg_color, 0.32); }
 .command-bar .run.stop {
-  background-color: @window_fg_color;
-  color: @window_bg_color;
+  background-color: alpha(@signal_color, 0.1);
+  color: @signal_color;
+  box-shadow: inset 0 0 0 1px alpha(@signal_color, 0.75), 0 0 12px 0 alpha(@signal_color, 0.18);
 }
+.command-bar .run.stop:hover { background-color: alpha(@signal_color, 0.2); }
+.command-bar .run.stop:active { background-color: alpha(@signal_color, 0.3); }
+.command-bar .run:disabled { box-shadow: inset 0 0 0 1px @edge_color; color: @window_fg_color; background-color: transparent; }
 /* A second thing to do, which stays on until it is pressed again. */
-.command-bar .listen {
-  border-radius: 18px;
-  min-height: 48px;
-  padding: 0 18px;
-  font-weight: 700;
+.command-bar .listen { padding: 0 18px; font-weight: 600; }
+.command-bar .listen:checked {
+  background-color: alpha(@accent_bg_color, 0.16);
+  color: @accent_color;
+  box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.6);
 }
-.command-bar .listen:checked { background-color: @tcp_color; color: @panel_color; }
-.command-bar .options {
-  border-radius: 18px;
-  min-width: 48px;
-  min-height: 48px;
-  padding: 0;
-}
+.command-bar .options > button, .command-bar button.options { min-width: 48px; padding: 0; }
+.command-bar dropdown > button, .command-bar .rule-menu > button { padding: 0 14px; }
 
 /* A row of toggle buttons where one is always on. */
 .segments {
-  background-color: alpha(@window_fg_color, 0.08);
-  border-radius: 18px;
+  background-color: alpha(@window_fg_color, 0.03);
+  box-shadow: inset 0 0 0 1px @edge_color;
+  border-radius: 12px;
   padding: 4px;
 }
 .segments button {
   background: none;
   box-shadow: none;
-  border-radius: 14px;
+  border-radius: 9px;
   min-height: 40px;
   padding: 0 16px;
-  font-weight: 600;
+  font-weight: 500;
 }
 /* Lets the page shrink to 360 px. */
 .narrow .segments button { padding: 0 6px; }
-.segments button:checked {
-  background-color: @window_fg_color;
-  color: @window_bg_color;
-}
+.segments button:hover { background-color: alpha(@window_fg_color, 0.06); }
+.segments button:checked { background-color: alpha(@window_fg_color, 0.13); }
 
 .headline {
-  font-size: 2.9em;
-  font-weight: 900;
-  letter-spacing: -0.03em;
+  font-size: 2.6em;
+  font-weight: 300;
+  letter-spacing: -0.02em;
   font-feature-settings: "tnum";
 }
 .headline.found { color: @signal_color; }
 /* A large figure beside or below a headline */
-.stat-value { font-size: 1.5em; font-weight: 800; font-feature-settings: "tnum"; }
-.panel-title { font-size: 1.15em; font-weight: 800; }
+.stat-value { font-size: 1.4em; font-weight: 400; font-feature-settings: "tnum"; }
+.panel-title { font-size: 1.1em; font-weight: 600; }
 
-.count { font-weight: 800; font-feature-settings: "tnum"; }
-.swatch { min-width: 11px; min-height: 11px; border-radius: 4px; }
-.swatch.open { background-color: @accent_bg_color; }
+.count { font-weight: 600; font-feature-settings: "tnum"; }
+.swatch { min-width: 11px; min-height: 11px; border-radius: 3px; }
+.swatch.open { background-color: @signal_color; }
 .swatch.closed { background-color: @closed_color; }
 .swatch.filtered { box-shadow: inset 0 0 0 2px @filtered_color; }
 
 /* Results tables */
 .results, .results > listview { background: none; }
 .results > header > button { padding: 6px 8px; }
+.results > header > button, .results > header > button * { color: alpha(@window_fg_color, 0.78); }
 .results > listview > row { border-radius: 12px; }
 .port {
-  font-size: 1.5em;
-  font-weight: 800;
+  font-size: 1.35em;
+  font-weight: 500;
   font-feature-settings: "tnum";
 }
 .latency { font-feature-settings: "tnum"; }
@@ -124,11 +171,6 @@
 .details { padding: 14px; }
 .result-open { color: @signal_color; font-weight: 700; }
 .result-filtered { color: @filtered_color; }
-.command-bar dropdown > button, .command-bar .rule-menu > button {
-  border-radius: 18px;
-  min-height: 48px;
-  padding: 0 14px;
-}
 .hex, .hex text { background: none; }
 .hex { font-family: monospace; font-feature-settings: "tnum"; }
 
@@ -136,7 +178,8 @@
 .site { font-size: 1.15em; font-weight: 700; }
 .site-missing { color: @filtered_color; }
 .finding {
-  background-color: alpha(@window_fg_color, 0.05);
+  background-color: alpha(@window_fg_color, 0.04);
+  box-shadow: inset 0 0 0 1px @edge_color;
   border-radius: 14px;
   padding: 12px 14px;
 }
@@ -160,13 +203,14 @@
 
 /* Alerts */
 .alert-card {
-  background-color: alpha(@signal_color, 0.12);
-  border-radius: 16px;
+  background-color: alpha(@signal_color, 0.07);
+  box-shadow: inset 2px 0 0 0 @signal_color;
+  border-radius: 6px;
   padding: 14px 16px;
 }
-.alert-card.own { background-color: alpha(@window_fg_color, 0.06); }
+.alert-card.own { background-color: alpha(@window_fg_color, 0.04); box-shadow: inset 2px 0 0 0 @edge_color; }
 .alert-icon { color: @signal_color; -gtk-icon-size: 22px; }
-.alert-time { opacity: 0.7; font-feature-settings: "tnum"; }
+.alert-time { opacity: 0.82; font-feature-settings: "tnum"; }
 .ongoing .alert-time { color: @signal_color; opacity: 1; font-weight: 700; }
 .own .alert-icon, .own .alert-time { color: inherit; }
 
@@ -176,7 +220,8 @@
 .severity-low { color: @tcp_color; font-weight: 700; }
 .severity-none { opacity: 0.7; }
 .flaw {
-  background-color: alpha(@window_fg_color, 0.05);
+  background-color: alpha(@window_fg_color, 0.04);
+  box-shadow: inset 0 0 0 1px @edge_color;
   border-radius: 14px;
   padding: 12px;
 }
@@ -194,7 +239,8 @@
 .listening { color: @tcp_color; font-weight: 700; }
 .node { background: none; box-shadow: none; padding: 0; border-radius: 14px; }
 .node-dot {
-  background-color: @closed_color;
+  background-color: @node_color;
+  box-shadow: inset 0 0 0 1px @edge_color;
   color: @window_fg_color;
   border-radius: 22px;
   min-width: 44px;
@@ -205,8 +251,8 @@
   outline-offset: 0;
 }
 .node.heard .node-dot { outline-color: alpha(@tcp_color, 0.55); transition-duration: 80ms; }
-.node.has-open .node-dot { background-color: @accent_bg_color; color: @accent_fg_color; }
-.node.self .node-dot { box-shadow: 0 0 0 2px @panel_color, 0 0 0 4px @window_fg_color; }
-.node label { background-color: @panel_color; border-radius: 6px; } /* over the lines */
+.node.has-open .node-dot { color: @signal_color; box-shadow: inset 0 0 0 1px @signal_color, 0 0 12px 0 alpha(@signal_color, 0.25); }
+.node.self .node-dot { box-shadow: inset 0 0 0 1px @accent_color, 0 0 12px 0 alpha(@accent_bg_color, 0.3); color: @accent_color; }
+.node label { background-color: alpha(@panel_color, 0.75); border-radius: 6px; } /* over the lines */
 .node:hover label, .node.chosen label { font-weight: 800; }
-.node.chosen .node-dot { box-shadow: 0 0 0 2px @panel_color, 0 0 0 5px @signal_color; }
+.node.chosen .node-dot { box-shadow: inset 0 0 0 2px @window_fg_color, 0 0 14px 0 alpha(@window_fg_color, 0.35); }

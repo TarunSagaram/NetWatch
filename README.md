@@ -28,6 +28,8 @@ A network security tool for Windows and Linux, written in C. It scans for open p
 
 ## Features
 
+The window is dark, with a button at the top left for light mode. Your choice is remembered.
+
 ### Scanner
 
 - **Quick scans.** One thread drives up to 512 non-blocking connections (`epoll` on Linux, `WSAPoll` on Windows). All 65,535 ports of localhost take about half a second on Linux and three seconds on Windows (`make test` prints the time on your machine).
@@ -35,7 +37,7 @@ A network security tool for Windows and Linux, written in C. It scans for open p
 - **Live port map.** Every tile is a port, or a run of ports, and fills in as it is checked. Hover over one for details.
 - **Always responsive.** Results appear as they are found, and a scan can be stopped at any time.
 - **IPv4, IPv6 and hostnames.**
-- **Sortable results** with port, service, known flaws and latency. Follows the system's light or dark theme.
+- **Sortable results** with port, service, known flaws and latency.
 
 ### Vulnerability check
 
@@ -223,6 +225,8 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/tls_probe.c` | Offers a server one kind of encryption at a time. |
 | `src/certificate.c` | Reads the dates, names, key and signature of a certificate. |
 | `src/style.css` | The look, with dark colors in `style-dark.css`. |
+| `src/backdrop.c` | The city skyline behind the window. |
+| `src/theme.c` | The button for light and dark mode, and the choice it remembers. |
 | `windows/package.sh` | Gathers the Windows app and its libraries in one folder. |
 | `src/main.c` | Application window, which holds one page per tool. |
 
