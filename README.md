@@ -10,6 +10,8 @@ A network security tool for Windows and Linux, written in C. It scans for open p
 
 ![A map of a pretend home network, with one device chosen](docs/screenshot-map.png)
 
+![The same network found only by listening, before anything was sent](docs/screenshot-listening.png)
+
 ![A security report with its risk rating](docs/screenshot-report.png)
 
 ![The packets that decided each port's result](docs/screenshot-scan-replies.png)
@@ -56,8 +58,11 @@ This product uses the NVD API but is not endorsed or certified by the NVD.
 
 - **Finds the devices on a network**, also ones that ignore every connection, by asking the system which of them answered on the cable or Wi-Fi.
 - **Names, makers and open ports.** Names come from your router, from the devices themselves over mDNS, or from Windows computers over NetBIOS. Makers come from the hardware address. 19 telling ports are checked on each device, which is few enough not to look like a port scan.
+- **Listens too.** **Listen** adds devices live as they announce themselves, without sending anything. It reads who is there from ARP, which address and name a device asks the router for from DHCP, and what a device calls itself from mDNS. A device glows on the map when it is heard. Listening and searching work together, and fill in each other's gaps.
 - **One click to a full scan** of any device on the map.
-- **No special rights needed.**
+- **No special rights needed** to search. Listening needs the same rights as the sniffer.
+
+Listening takes patience: a device that stays silent is not seen, and some Wi-Fi networks keep devices from hearing each other. It can't tell which ports are open, and it trusts what devices say about themselves.
 
 It covers IPv4 networks of up to 1,024 addresses. What kind of device something is, such as a printer, is a guess from its open ports. Behind another router, only devices that answer connections are found, and their makers can't be seen. That includes the home network when the Linux version runs in WSL, which has a small network of its own. The Windows version sees it directly.
 
@@ -107,7 +112,7 @@ make
 ./netwatch
 ```
 
-The scanner and the certificate check need no special rights. The sniffer, the alerts and the list of sites do: Linux only lets trusted programs read network traffic. Allow this copy once, and again after each rebuild:
+The scanner and the certificate check need no special rights. The sniffer, the alerts, the list of sites and listening on the map do: Linux only lets trusted programs read network traffic. Allow this copy once, and again after each rebuild:
 
 ```bash
 sudo setcap cap_net_raw+ep ./netwatch
@@ -126,7 +131,7 @@ make package
 
 This fills the folder `windows/NetWatch`. Open `NetWatch.exe` in it. The folder holds everything the app needs, so it can be moved, or copied to a computer without MSYS2.
 
-The sniffer, the alerts and the list of sites also need the free [Npcap](https://npcap.com/#download) driver, installed with its option to restrict it to administrators left off. Any program on the computer can then capture traffic. Everything else works without it.
+The sniffer, the alerts, the list of sites and listening on the map also need the free [Npcap](https://npcap.com/#download) driver, installed with its option to restrict it to administrators left off. Any program on the computer can then capture traffic. Everything else works without it.
 
 ## Tests
 
@@ -134,7 +139,7 @@ The sniffer, the alerts and the list of sites also need the free [Npcap](https:/
 make test
 ```
 
-The tests need no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS messages, HTTPS connections and certificates get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. On Linux they run with AddressSanitizer and UndefinedBehaviorSanitizer.
+The tests need no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS and DHCP messages, HTTPS connections and certificates get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. On Linux they run with AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ### Trying the attacks (Linux)
 
@@ -144,7 +149,7 @@ make demo        # opens NetWatch and repeats the attacks while you watch
 make demo-map    # opens NetWatch in a pretend home network, to try the map
 ```
 
-`make test-live` also searches the pretend home network and checks every device that is found. All of them run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but the attacks do need libpcap, the `ip` command and a system that lets users create namespaces. In the demo, open **Alerts** and choose **Watch**.
+`make test-live` also listens to the pretend home network, checks that nothing was sent meanwhile, then searches it and checks every device that is found. All of them run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but they do need libpcap, the `ip` command and a system that lets users create namespaces. In `make demo`, open **Alerts** and choose **Watch**. In `make demo-map`, open **Map** and choose **Listen** or **Find devices**.
 
 ## How it works
 
@@ -161,6 +166,7 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/checker.c` | Runs those steps in the background after a scan. |
 | `src/flaw_view.c` | The details of one port. |
 | `src/discover.c` | Finds the devices on a network. No GUI code. |
+| `src/device_watch.c` | Learns which devices are there from captured ARP, DHCP and mDNS packets. No GUI code. |
 | `src/lan.c`, `src/names.c` | Ask the system about the local network (`lan_linux.c`, `lan_windows.c`), and devices for their names. |
 | `src/map_page.c`, `src/network_map.c` | The map screen, and the picture on it. |
 | `src/report.c`, `src/report_pdf.c` | Rate a scan and write the report as a web page or a PDF. |

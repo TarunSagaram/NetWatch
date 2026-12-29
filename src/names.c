@@ -6,6 +6,7 @@
 #include <strings.h>
 
 #define HEADER 12
+#define TYPE_A 1
 #define TYPE_PTR 12
 #define TYPE_NBSTAT 0x21
 #define CLASS_IN 1
@@ -93,7 +94,7 @@ static size_t read_name(const uint8_t *data, size_t len, size_t at, char *text, 
 }
 
 /* Keeps only characters that belong in a device name. */
-static bool clean(char *name)
+bool names_clean(char *name)
 {
     static const char *const endings[] = { ".local", ".lan", ".home", ".home.arpa", ".localdomain",
                                            ".internal", ".mshome.net" };
@@ -146,8 +147,55 @@ bool names_read_reverse(const uint8_t *data, size_t len, uint32_t *address, char
         if (at + length > len)
             return false;
         if (type == TYPE_PTR && read_reverse_address(text, address) &&
-            read_name(data, len, at, name, size) && clean(name))
+            read_name(data, len, at, name, size) && names_clean(name))
             return true;
+        at += length;
+    }
+    return false;
+}
+
+/* Browsers announce made-up names, such as 5d2f...-....local, to hide the address. */
+static bool is_made_up(const char *name)
+{
+    return strlen(name) == 36 && strspn(name, "0123456789abcdefABCDEF-") == 36 &&
+           name[8] == '-' && name[13] == '-' && name[18] == '-' && name[23] == '-';
+}
+
+bool names_read_mdns(const uint8_t *data, size_t len, uint32_t sender, char *name, size_t size)
+{
+    static const char ending[] = ".local.";
+    char text[256];
+
+    if (len < HEADER || !(data[2] & 0x80))
+        return false; /* a question, perhaps whether a name is still free */
+    size_t at = HEADER;
+    for (unsigned n = get16(data + 4); n > 0; n--) {
+        at = read_name(data, len, at, text, sizeof text);
+        if (!at || at + 4 > len)
+            return false;
+        at += 4;
+    }
+    unsigned records = (unsigned)get16(data + 6) + get16(data + 8) + get16(data + 10);
+    for (; records > 0; records--) {
+        at = read_name(data, len, at, text, sizeof text);
+        if (!at || at + 10 > len)
+            return false;
+        const uint8_t *r = data + at;
+        size_t length = get16(r + 8), n = strlen(text);
+        at += 10;
+        if (at + length > len)
+            return false;
+        bool leaving = get16(r + 4) == 0 && get16(r + 6) == 0; /* valid for 0 seconds */
+        /* The highest bit of the class has a meaning of its own in mDNS. */
+        if (get16(r) == TYPE_A && (get16(r + 2) & 0x7FFF) == CLASS_IN && length == 4 && !leaving &&
+            ((uint32_t)get16(data + at) << 16 | get16(data + at + 2)) == sender &&
+            n >= sizeof ending && strcasecmp(text + n - (sizeof ending - 1), ending) == 0) {
+            text[n - (sizeof ending - 1)] = '\0';
+            if (!is_made_up(text) && names_clean(text)) {
+                snprintf(name, size, "%s", text);
+                return true;
+            }
+        }
         at += length;
     }
     return false;
@@ -170,7 +218,7 @@ bool names_read_netbios(const uint8_t *data, size_t len, char *name, size_t size
         if (data[at + 15] != 0 || is_group)
             continue; /* a service or a workgroup, not the computer */
         snprintf(name, size, "%.15s", (const char *)data + at);
-        return clean(name);
+        return names_clean(name);
     }
     return false;
 }

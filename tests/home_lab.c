@@ -4,8 +4,8 @@
  * printer, a television and so on. Linux gives it no route to the real network,
  * so nothing can leave. Needs no administrator rights.
  *
- *   home_lab             searches it for real and checks what was found
- *   home_lab ./netwatch  opens the app in there
+ *   home_lab             listens to it, then searches it, and checks what was found
+ *   home_lab ./netwatch  opens the app in there, while devices announce themselves
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -24,6 +24,8 @@
 #include <unistd.h>
 
 #include "../src/attack_watch.h"
+#include "../src/capture.h"
+#include "../src/device_watch.h"
 #include "../src/discover.h"
 #include "../src/names.h"
 
@@ -65,6 +67,7 @@ static const Pretend devices[] = {
 #define N_DEVICES (sizeof devices / sizeof *devices)
 
 static int wire = -1; /* the other end of the cable */
+static atomic_uint received; /* packets from this computer */
 
 static void die(const char *what)
 {
@@ -232,6 +235,8 @@ static void *play(void *unused)
     (void)unused;
     for (;;) {
         ssize_t len = read(wire, frame, sizeof frame);
+        if (len > 0)
+            atomic_fetch_add(&received, 1);
         if (len < 42)
             continue;
         if (get16(frame + 12) == 0x0806) {
@@ -256,6 +261,102 @@ static void *play(void *unused)
             play_reverse(frame, body, udp_len, false);
         else if (get16(body + 2) == 5353 && to == 0xE00000FB)
             play_reverse(frame, body, udp_len, true);
+    }
+    return NULL;
+}
+
+/* ---- What devices say without being asked ---- */
+
+static const uint8_t to_all[6] = { 255, 255, 255, 255, 255, 255 };
+
+static void send_frame(const uint8_t *frame, size_t len)
+{
+    if (write(wire, frame, len) < 0)
+        perror("write");
+}
+
+/* "This address is mine", or with claimed 0, "does anyone have this address?" */
+static void announce_arp(const Pretend *who, bool claimed)
+{
+    uint8_t out[42] = { 0 };
+    static const uint8_t start[] = { 8, 6, 0, 1, 8, 0, 6, 4, 0, 1 };
+    memcpy(out, to_all, 6);
+    memcpy(out + 6, who->mac, 6);
+    memcpy(out + 12, start, sizeof start);
+    memcpy(out + 22, who->mac, 6);
+    if (claimed)
+        put32(out + 28, NET | who->host);
+    put32(out + 38, NET | who->host);
+    send_frame(out, sizeof out);
+}
+
+/* A UDP packet to everyone, from an address or, with 0, from none. */
+static void announce_udp(const Pretend *who, uint32_t from, uint32_t to, unsigned from_port,
+                         unsigned to_port, const uint8_t *data, size_t len)
+{
+    uint8_t out[600] = { 0 };
+    memcpy(out, to_all, 6);
+    memcpy(out + 6, who->mac, 6);
+    put16(out + 12, 0x0800);
+    uint8_t *ip = out + 14;
+    ip[0] = 0x45;
+    put16(ip + 2, (unsigned)(28 + len));
+    ip[8] = 255;
+    ip[9] = 17;
+    put32(ip + 12, from);
+    put32(ip + 16, to);
+    put16(ip + 10, fold(sum(ip, 20, 0)));
+    put16(ip + 20, from_port);
+    put16(ip + 22, to_port);
+    put16(ip + 24, (unsigned)(8 + len));
+    memcpy(ip + 28, data, len);
+    send_frame(out, 42 + len);
+}
+
+static void announce_mdns(const Pretend *who)
+{
+    uint8_t out[120] = { 0 };
+    size_t at = 12;
+    out[2] = 0x84;
+    out[7] = 1;
+    at += put_label(out + at, who->name);
+    at += put_label(out + at, "local");
+    at++;
+    put16(out + at, 1);
+    put16(out + at + 2, 0x8001);
+    put32(out + at + 4, 120);
+    put16(out + at + 8, 4);
+    put32(out + at + 10, NET | who->host);
+    announce_udp(who, NET | who->host, 0xE00000FB, 5353, 5353, out, at + 14);
+}
+
+/* Joins the network the way a phone does. */
+static void announce_dhcp(const Pretend *who, const char *name)
+{
+    uint8_t out[300] = { 1, 1, 6 };
+    static const uint8_t options[] = { 0x63, 0x82, 0x53, 0x63, 53, 1, 3, 12 };
+    memcpy(out + 28, who->mac, 6);
+    memcpy(out + 236, options, sizeof options);
+    size_t n = put_label(out + 244, name);
+    out[244 + n] = 255;
+    announce_udp(who, 0, 0xFFFFFFFF, 68, 67, out, sizeof out);
+    announce_arp(who, false);
+    announce_arp(who, true);
+}
+
+/* For the app: one device after the other, over and over. */
+static void *keep_announcing(void *unused)
+{
+    (void)unused;
+    for (unsigned i = 0;; i++) {
+        const Pretend *who = &devices[i % N_DEVICES];
+        sleep(2);
+        if (who->host == 52)
+            announce_dhcp(who, "Pixel-8");
+        else if (who->naming == NAMED_BY_MDNS && who->name)
+            announce_mdns(who);
+        else
+            announce_arp(who, true);
     }
     return NULL;
 }
@@ -298,6 +399,7 @@ static void build_network(void)
     run(text);
     if (computer < 0 || setns(others, CLONE_NEWNET) != 0)
         die("setns");
+    write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1"); /* it talks by itself */
     run("ip link set others up");
     wire = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     struct sockaddr_ll end = { .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL),
@@ -308,6 +410,7 @@ static void build_network(void)
         die("Could not play the other devices");
     if (setns(computer, CLONE_NEWNET) != 0)
         die("setns");
+    write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1");
     run("ip addr add 192.168.77.10/24 dev home0 && ip link set home0 up && "
         "ip route add default via 192.168.77.1 && "
         "ip neigh add 192.168.77.90 lladdr 3c:d9:2b:09:09:09 dev home0 nud stale");
@@ -372,6 +475,62 @@ static void check_device(const Found *all, const Pretend *want)
            device->maker[0] ? device->maker : "-", device->n_open);
 }
 
+static pthread_mutex_t hearing = PTHREAD_MUTEX_INITIALIZER;
+
+static void on_heard(const CapturedPacket *packet, void *user)
+{
+    pthread_mutex_lock(&hearing);
+    device_watch_packet(user, &packet->info, packet->data, packet->time);
+    pthread_mutex_unlock(&hearing);
+}
+
+static void check_heard(const DeviceWatch *watch, unsigned host, unsigned how, const char *name)
+{
+    char who[LAN_ADDRESS_LEN];
+    const Pretend *want = find(NET | host);
+    const HeardDevice *device = NULL;
+    lan_address_text(NET | host, who);
+    for (size_t i = 0; i < device_watch_count(watch); i++)
+        if (device_watch_device(watch, i)->address == (NET | host))
+            device = device_watch_device(watch, i);
+    check(device, who, "was not heard");
+    if (!device)
+        return;
+    check(device->heard == how, who, "was heard in another way");
+    check(strcmp(device->name, name) == 0, who, "gave another name");
+    check(device->has_mac && memcmp(device->mac, want->mac, 6) == 0, who,
+          "gave another hardware address");
+    printf("  %-15s %-18s heard\n", who, name[0] ? name : "-");
+}
+
+/* Only listens. This computer must stay silent all the while. */
+static void test_listening(void)
+{
+    const AddressRange range = { NET + 1, NET + 254 };
+    char error[CAPTURE_ERROR_LEN];
+    Capture *capture;
+    DeviceWatch *watch = device_watch_new(&range);
+    unsigned before = atomic_load(&received);
+
+    if (!watch || capture_start("home0", device_watch_filter, on_heard, watch, &capture, error)) {
+        check(false, "listening", watch ? error : "out of memory");
+        return;
+    }
+    announce_arp(find(NET | 23), true);
+    announce_arp(find(NET | 60), false); /* only asks, so it is not there yet */
+    announce_mdns(find(NET | 40));
+    announce_dhcp(find(NET | 52), "Pixel-8");
+    usleep(700 * 1000);
+    capture_stop(capture);
+
+    check_heard(watch, 23, HEARD_ARP, "");
+    check_heard(watch, 40, HEARD_MDNS, "living-room-tv");
+    check_heard(watch, 52, HEARD_ARP | HEARD_DHCP, "Pixel-8");
+    check(device_watch_count(watch) == 3, "listening", "heard a wrong number of devices");
+    check(atomic_load(&received) == before, "listening", "sent something");
+    device_watch_free(watch);
+}
+
 static int test(void)
 {
     static Found all;
@@ -382,6 +541,7 @@ static int test(void)
     check(lan_suggest(suggestion, sizeof suggestion) &&
               strcmp(suggestion, "192.168.77.0/24") == 0, suggestion, "is a wrong suggestion");
 
+    test_listening();
     clock_gettime(CLOCK_MONOTONIC, &before);
     check(discover_run(&range, &events, NULL) == 0, "search", "failed");
     clock_gettime(CLOCK_MONOTONIC, &after);
@@ -415,10 +575,14 @@ int main(int argc, char *argv[])
         return test();
     pid_t app = fork();
     if (app == 0) {
+        /* Without the session bus, a copy that is already open is left alone. */
+        setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1);
         execvp(argv[1], argv + 1);
         perror(argv[1]);
         _exit(127);
     }
+    if (pthread_create(&thread, NULL, keep_announcing, NULL) != 0)
+        die("pthread_create");
     int status = 0;
     waitpid(app, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;

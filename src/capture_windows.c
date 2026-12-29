@@ -93,7 +93,8 @@ size_t capture_names(const char *device, char names[][CAPTURE_NAME_LEN], size_t 
     for (IP_ADAPTER_ADDRESSES *a = all; a && n < max; a = a->Next) {
         char label[CAPTURE_NAME_LEN];
         label_of(a, label);
-        if (a->IfType != IF_TYPE_SOFTWARE_LOOPBACK && (any || strcmp(label, device) == 0))
+        if (a->IfType != IF_TYPE_SOFTWARE_LOOPBACK && (any || strcmp(label, device) == 0 ||
+                                                      strcmp(a->AdapterName, device) == 0))
             snprintf(names[n++], CAPTURE_NAME_LEN, PREFIX "%s", a->AdapterName);
     }
     free(all);

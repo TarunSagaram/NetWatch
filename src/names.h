@@ -24,4 +24,11 @@ bool names_read_reverse(const uint8_t *data, size_t len, uint32_t *address, char
                         size_t size);
 bool names_read_netbios(const uint8_t *data, size_t len, char *name, size_t size);
 
+/* Reads the name that the sender of an mDNS announcement gives itself. */
+bool names_read_mdns(const uint8_t *data, size_t len, uint32_t sender, char *name, size_t size);
+
+/* Removes endings such as ".local" and characters that don't belong in a device
+ * name. Returns false if nothing is left. */
+bool names_clean(char *name);
+
 #endif

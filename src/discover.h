@@ -24,6 +24,7 @@ typedef struct {
     char maker[64], name[64]; /* empty when unknown */
     uint16_t open[DEVICE_PORTS]; /* ascending */
     unsigned n_open;
+    bool only_heard; /* by listening, which checks no ports; see device_watch.h */
 } Device;
 
 typedef enum {

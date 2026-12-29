@@ -53,6 +53,10 @@ typedef struct {
     /* For ARP: the hardware address that src says it has. */
     bool has_arp_mac;
     uint8_t arp_mac[6];
+    bool arp_is_answer; /* and not a question */
+    /* Which device on the same cable or Wi-Fi sent the packet. */
+    bool has_link_mac;
+    uint8_t link_mac[6];
     /* What TCP or UDP carries. The offset counts from the start of the packet. */
     uint32_t tcp_seq;
     uint32_t payload_offset;

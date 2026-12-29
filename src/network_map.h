@@ -20,6 +20,9 @@ void network_map_clear(NetworkMap *map);
 /* Adds a device, or updates the one with the same address. */
 void network_map_put(NetworkMap *map, const Device *device);
 
+/* Makes a device glow, because it was just heard, or stops that. */
+void network_map_set_glow(NetworkMap *map, guint32 address, gboolean glow);
+
 /* Marks one device, or none for 0. */
 void network_map_choose(NetworkMap *map, guint32 address);
 

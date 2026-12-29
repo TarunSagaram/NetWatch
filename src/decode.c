@@ -288,6 +288,7 @@ static void decode_arp(Bytes b, PacketInfo *out)
     inet_ntop(AF_INET, b.p + 24, out->dst, sizeof out->dst);
     out->has_arp_mac = true;
     memcpy(out->arp_mac, b.p + 8, sizeof out->arp_mac);
+    out->arp_is_answer = be16(b.p + 6) == 2;
     if (be16(b.p + 6) == 1)
         summarize(out, "Who has %s? Tell %s", out->dst, out->src);
     else
@@ -332,13 +333,13 @@ bool decode_supports_link(int link_type)
 void decode_packet(int link_type, const uint8_t *data, size_t caplen, PacketInfo *out)
 {
     Bytes b = {data, caplen, data};
-    size_t header, type_at;
+    size_t header, type_at, mac_at;
 
     memset(out, 0, sizeof *out);
     switch (link_type) {
-    case LINK_ETHERNET: header = 14; type_at = 12; break;
-    case LINK_LINUX_SLL: header = 16; type_at = 14; break;
-    case LINK_LINUX_SLL2: header = 20; type_at = 0; break;
+    case LINK_ETHERNET: header = 14; type_at = 12; mac_at = 6; break;
+    case LINK_LINUX_SLL: header = 16; type_at = 14; mac_at = 6; break;
+    case LINK_LINUX_SLL2: header = 20; type_at = 0; mac_at = 12; break;
     case LINK_RAW:
         decode_bare_ip(b, out);
         return;
@@ -356,6 +357,11 @@ void decode_packet(int link_type, const uint8_t *data, size_t caplen, PacketInfo
         cut_short(out, "link");
         return;
     }
+    /* The "any" formats also say how long the hardware address is. */
+    out->has_link_mac = link_type == LINK_ETHERNET ||
+                        (link_type == LINK_LINUX_SLL ? be16(b.p + 4) : b.p[11]) == 6;
+    if (out->has_link_mac)
+        memcpy(out->link_mac, b.p + mac_at, sizeof out->link_mac);
     uint16_t type = be16(b.p + type_at);
     skip(&b, header);
     decode_ethertype(type, b, out);

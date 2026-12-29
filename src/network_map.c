@@ -260,14 +260,26 @@ void network_map_put(NetworkMap *self, const Device *device)
     gtk_image_set_from_icon_name(GTK_IMAGE(node->icon), device_icon(device_kind(device)));
     set_class(node->button, "has-open", device->n_open > 0);
     set_class(node->button, "self", device->is_self);
-    char *tip = g_strdup_printf("%s%s%s, %u open port%s", label, device->name[0] ? " · " : "",
-                                device->name[0] ? address : "", device->n_open,
-                                device->n_open == 1 ? "" : "s");
+    char *ports = device->only_heard ? g_strdup("ports not checked")
+                                     : g_strdup_printf("%u open port%s", device->n_open,
+                                                       device->n_open == 1 ? "" : "s");
+    char *tip = g_strdup_printf("%s%s%s, %s", label, device->name[0] ? " · " : "",
+                                device->name[0] ? address : "", ports);
+    g_free(ports);
     gtk_widget_set_tooltip_text(node->button, tip);
     gtk_accessible_update_property(GTK_ACCESSIBLE(node->button), GTK_ACCESSIBLE_PROPERTY_LABEL,
                                    tip, -1);
     g_free(tip);
     gtk_widget_queue_resize(GTK_WIDGET(self));
+}
+
+void network_map_set_glow(NetworkMap *self, guint32 address, gboolean glow)
+{
+    for (guint i = 0; i < self->nodes->len; i++) {
+        Node *node = g_ptr_array_index(self->nodes, i);
+        if (node->address == address)
+            set_class(node->button, "heard", glow);
+    }
 }
 
 void network_map_choose(NetworkMap *self, guint32 address)

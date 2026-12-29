@@ -83,7 +83,8 @@ int main(void)
 
     p = decode(LINK_ETHERNET, arp, sizeof arp);
     CHECK(p.protocol == PROTO_ARP);
-    CHECK(p.has_arp_mac && !memcmp(p.arp_mac, arp + 22, 6));
+    CHECK(p.has_arp_mac && !memcmp(p.arp_mac, arp + 22, 6) && !p.arp_is_answer);
+    CHECK(p.has_link_mac && !memcmp(p.link_mac, arp + 6, 6));
     CHECK(!strcmp(p.summary, "Who has 10.0.0.2? Tell 10.0.0.1"));
 
     static const uint8_t rejected[] = {ETH(0x0800), IP4(1, 56), 3, 3, 0, 0, 0, 0, 0, 0,
