@@ -18,6 +18,7 @@ G_DECLARE_FINAL_TYPE(StoryRow, story_row, STORY, ROW, GObject)
 struct _StoryRow {
     GObject parent;
     PortStory story;
+    Verdict placed; /* the result that the list is sorted by */
 };
 G_DEFINE_FINAL_TYPE(StoryRow, story_row, G_TYPE_OBJECT)
 
@@ -68,11 +69,11 @@ static int compare_result(gconstpointer a, gconstpointer b, gpointer data)
         [VERDICT_OPEN] = 0, [VERDICT_REJECTED] = 1, [VERDICT_SILENT] = 2,
         [VERDICT_WAITING] = 3, [VERDICT_CLOSED] = 4,
     };
-    const PortStory *x = &((const StoryRow *)a)->story, *y = &((const StoryRow *)b)->story;
+    const StoryRow *x = a, *y = b;
     (void)data;
-    if (x->verdict != y->verdict)
-        return rank[x->verdict] - rank[y->verdict];
-    return (int)x->port - (int)y->port;
+    if (x->placed != y->placed)
+        return rank[x->placed] - rank[y->placed];
+    return (int)x->story.port - (int)y->story.port;
 }
 
 static int compare_port(gconstpointer a, gconstpointer b, gpointer data)
@@ -126,6 +127,16 @@ static void show_message(ScanView *self, const char *icon, const char *title, co
     gtk_stack_set_visible_child_name(GTK_STACK(self->stack), "empty");
 }
 
+/* Sorts the rows by their current results. In between, they keep their places, as
+ * the list must not change its mind about two rows while it adds others. */
+static void sort_rows(ScanView *self)
+{
+    for (guint port = 1; port < PORTS; port++)
+        if (self->row_of[port])
+            self->row_of[port]->placed = self->row_of[port]->story.verdict;
+    gtk_sorter_changed(self->result_sorter, GTK_SORTER_CHANGE_DIFFERENT);
+}
+
 static void collect(ScanView *self)
 {
     unsigned counts[VERDICT_COUNT];
@@ -153,6 +164,7 @@ static void collect(ScanView *self)
         } else {
             row = g_object_new(STORY_TYPE_ROW, NULL);
             row->story = stories[i];
+            row->placed = stories[i].verdict;
             self->row_of[stories[i].port] = row;
             g_ptr_array_add(added, row);
         }
@@ -165,7 +177,7 @@ static void collect(ScanView *self)
     }
     /* Sorting tens of thousands of rows is only worth it once, at the end. */
     if (moved && (total <= LIVE_SORT_LIMIT || !self->capture))
-        gtk_sorter_changed(self->result_sorter, GTK_SORTER_CHANGE_DIFFERENT);
+        sort_rows(self);
     g_ptr_array_unref(added);
     g_free(stories);
 
@@ -206,7 +218,7 @@ static void settle(ScanView *self)
     scan_watch_finish(self->watch);
     g_mutex_unlock(&self->lock);
     collect(self);
-    gtk_sorter_changed(self->result_sorter, GTK_SORTER_CHANGE_DIFFERENT);
+    sort_rows(self);
 
     guint seen = g_list_model_get_n_items(G_LIST_MODEL(self->rows));
     char *text = stats.dropped
