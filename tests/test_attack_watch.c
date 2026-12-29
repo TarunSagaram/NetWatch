@@ -24,7 +24,7 @@ static void tcp(AttackWatch *w, const char *src, int sport, const char *dst, int
     snprintf(p.dst, sizeof p.dst, "%s", dst);
     p.src_port = (uint16_t)sport;
     p.dst_port = (uint16_t)dport;
-    attack_watch_packet(w, &p, (struct timeval){1000 + ms / 1000, ms % 1000 * 1000});
+    attack_watch_packet(w, &p, NULL, (struct timeval){1000 + ms / 1000, ms % 1000 * 1000});
 }
 
 static void arp(AttackWatch *w, const char *src, uint8_t last_byte, long ms)
@@ -32,7 +32,7 @@ static void arp(AttackWatch *w, const char *src, uint8_t last_byte, long ms)
     PacketInfo p = {.protocol = PROTO_ARP, .has_arp_mac = true,
                     .arp_mac = {2, 0, 0, 0, 0, last_byte}};
     snprintf(p.src, sizeof p.src, "%s", src);
-    attack_watch_packet(w, &p, (struct timeval){1000 + ms / 1000, ms % 1000 * 1000});
+    attack_watch_packet(w, &p, NULL, (struct timeval){1000 + ms / 1000, ms % 1000 * 1000});
 }
 
 static void test_scan(uint8_t flags, const char *from, const char *to)

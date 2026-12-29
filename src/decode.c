@@ -154,6 +154,10 @@ static void decode_icmp(Bytes b, PacketInfo *out, bool v6)
         return;
     }
     uint8_t type = b.p[0], code = b.p[1];
+    out->has_icmp = true;
+    out->icmp_type = type;
+    out->icmp_code = code;
+    set_payload(b, v6 ? 4 : 8, out);
     if (type == (v6 ? 1 : 3))
         decode_rejected_tcp(b, out, v6);
     if (v6) {

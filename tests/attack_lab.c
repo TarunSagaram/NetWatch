@@ -191,7 +191,7 @@ static void on_packet(const CapturedPacket *packet, void *user)
 {
     (void)user;
     pthread_mutex_lock(&lock);
-    attack_watch_packet(watch, &packet->info, packet->time);
+    attack_watch_packet(watch, &packet->info, packet->data, packet->time);
     pthread_mutex_unlock(&lock);
 }
 
@@ -231,9 +231,44 @@ static int connect_to(const char *address, unsigned port)
     return result;
 }
 
+/* Sends text both ways over a real connection. Only one way is to the server. */
+static void talk(unsigned port, const char *text)
+{
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    int server = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0);
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(server, (struct sockaddr *)&at, sizeof at) || listen(server, 1) ||
+        connect(client, (struct sockaddr *)&at, sizeof at))
+        die("talk");
+    int other = accept(server, NULL, NULL);
+    if (write(client, text, strlen(text)) < 0 || write(other, text, strlen(text)) < 0)
+        die("talk");
+    usleep(100000);
+    close(client);
+    close(other);
+    close(server);
+}
+
+static void send_message(unsigned port)
+{
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (sendto(fd, "hi", 2, 0, (struct sockaddr *)&to, sizeof to) != 2)
+        die("send_message");
+    close(fd);
+}
+
 static int check(void)
 {
-    char error[CAPTURE_ERROR_LEN];
+    /* Ports that nothing else here uses, so that the other checks stay quiet. */
+    static const char lab_rules[] =
+        "alert tcp any any -> $HOME_NET 2323 (msg:\"Telnet attempt\"; flags:S; sid:1000001;)\n"
+        "alert tcp any any -> any 8081 (msg:\"Password in the clear\"; "
+        "flow:to_server,established; content:\"PASSWORD=\"; nocase; sid:1000002;)\n"
+        "alert udp any any -> any 5353 (msg:\"Many messages\"; "
+        "detection_filter:track by_src, count 5, seconds 60; sid:1000003;)\n";
+    char error[CAPTURE_ERROR_LEN], filter[ATTACK_FILTER_LEN];
     Capture *capture;
     Router router;
 
@@ -243,7 +278,9 @@ static int check(void)
 
     watch = attack_watch_new();
     attack_watch_set_router(watch, router.address, router.mac);
-    if (capture_start("any", attack_watch_filter, on_packet, NULL, &capture, error) != CAPTURE_OK) {
+    attack_watch_set_rules(watch, rules_read(lab_rules));
+    attack_watch_filter(watch, filter);
+    if (capture_start("any", filter, on_packet, NULL, &capture, error) != CAPTURE_OK) {
         printf("FAIL  %s\n", error);
         return 1;
     }
@@ -274,6 +311,15 @@ static int check(void)
     expect_alert(3, ALERT_FLOOD, NULL, 2000, "a flood from 100 faked addresses");
     play_impostor(5);
     expect_alert(4, ALERT_ROUTER, NULL, 5, "an impostor answering for the router");
+
+    for (int i = 0; i < 3; i++)
+        send_tcp(ntohl(inet_addr(ATTACKER)), 40000, 2323, TCP_SYN);
+    expect_alert(5, ALERT_RULE, ATTACKER, 3, "the user's rule for a port");
+    talk(8081, "user=me&Password=hunter2");
+    expect_alert(6, ALERT_RULE, "127.0.0.1", 1, "the user's rule for text in a connection");
+    for (int i = 0; i < 8; i++)
+        send_message(5353);
+    expect_alert(7, ALERT_RULE, "127.0.0.1", 3, "the user's rule for repeated messages");
 
     expect(capture_stats(capture).dropped == 0, "no packets missed");
     capture_stop(capture);

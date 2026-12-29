@@ -53,7 +53,9 @@ typedef struct {
     /* For ARP: the hardware address that src says it has. */
     bool has_arp_mac;
     uint8_t arp_mac[6];
-    /* What TCP or UDP carries. The offset counts from the start of the packet. */
+    bool has_icmp;
+    uint8_t icmp_type, icmp_code;
+    /* What TCP, UDP or ICMP carries. The offset counts from the start of the packet. */
     uint32_t tcp_seq;
     uint32_t payload_offset;
     uint32_t payload_length;
