@@ -6,6 +6,7 @@
 #include "capture.h"
 #include "lan.h"
 #include "router.h"
+#include "rules_view.h"
 #include "table.h"
 
 #define REFRESH_MS 250
@@ -24,7 +25,7 @@ struct _AlertsPage {
     AdwBin parent;
 
     GtkWidget *controls, *device, *hint, *button, *clear;
-    GtkWidget *headline, *status, *stack, *empty, *list;
+    GtkWidget *headline, *status, *stack, *empty, *list, *rules;
     AdwViewStackPage *tab; /* not owned: the window's stack outlives this page */
     GPtrArray *cards;      /* Card, oldest first */
     unsigned seen_id;      /* the newest alert the user has had on screen */
@@ -32,6 +33,7 @@ struct _AlertsPage {
     Capture *capture;
     Router router;
     guint refresh_id, router_id;
+    guint rule_count;
 
     char *own_target; /* what our scanner is scanning, or NULL */
     gint64 own_until; /* when that stops counting; 0 while it is at it */
@@ -46,7 +48,7 @@ static void on_packet(const CapturedPacket *packet, void *user)
 {
     AlertsPage *self = user;
     g_mutex_lock(&self->lock);
-    attack_watch_packet(self->watch, &packet->info, packet->time);
+    attack_watch_packet(self->watch, &packet->info, packet->data, packet->time);
     g_mutex_unlock(&self->lock);
 }
 
@@ -54,9 +56,14 @@ static void on_packet(const CapturedPacket *packet, void *user)
 
 static gboolean is_own_scan(AlertsPage *self, const Alert *alert)
 {
-    return alert->kind == ALERT_SCAN && self->own_target &&
-           (self->own_until == 0 || g_get_monotonic_time() < self->own_until) &&
-           strcmp(alert->target, self->own_target) == 0 && lan_is_own_address(alert->source);
+    if (!self->own_target ||
+        (self->own_until != 0 && g_get_monotonic_time() >= self->own_until))
+        return FALSE;
+    if (strcmp(alert->target, self->own_target) == 0 && lan_is_own_address(alert->source))
+        return alert->kind == ALERT_SCAN || alert->kind == ALERT_RULE;
+    /* A rule can also match what the scanned machine answers. */
+    return alert->kind == ALERT_RULE && strcmp(alert->source, self->own_target) == 0 &&
+           lan_is_own_address(alert->target);
 }
 
 static void on_scan_started(AlertsPage *self, const char *address, guint first, guint last)
@@ -113,6 +120,7 @@ static Card *add_card(AlertsPage *self, const Alert *alert)
         [ALERT_SCAN] = "system-search-symbolic",
         [ALERT_FLOOD] = "network-transmit-receive-symbolic",
         [ALERT_ROUTER] = "network-wired-symbolic",
+        [ALERT_RULE] = "dialog-warning-symbolic",
     };
     Card *card = g_new0(Card, 1);
     card->id = alert->id;
@@ -149,7 +157,7 @@ static void update_card(AlertsPage *self, Card *card, const Alert *alert, gint64
     long lasted = (long)(alert->last.tv_sec - alert->first.tv_sec);
     gboolean ongoing = self->capture && now - alert->last.tv_sec <= ONGOING_S;
 
-    if (card->own) {
+    if (card->own && alert->kind == ALERT_SCAN) {
         gtk_label_set_text(GTK_LABEL(card->title), "Your own port scan");
         g_snprintf(text, sizeof text,
                    "NetWatch's scanner tried %lu different ports on %s. Someone else doing this "
@@ -158,6 +166,8 @@ static void update_card(AlertsPage *self, Card *card, const Alert *alert, gint64
         alert_title(alert, text, sizeof text);
         gtk_label_set_text(GTK_LABEL(card->title), text);
         alert_detail(alert, text, sizeof text);
+        if (card->own)
+            g_strlcat(text, " NetWatch's own scan set this off.", sizeof text);
     }
     gtk_label_set_text(GTK_LABEL(card->detail), text);
 
@@ -201,8 +211,11 @@ static void show_empty(AlertsPage *self)
                      "page's tab.");
     else
         show_message(self, "channel-secure-symbolic", "Ready to watch",
-                     "NetWatch looks for port scans, floods of connections, and a device "
-                     "pretending to be your router.");
+                     self->rule_count
+                         ? "NetWatch looks for port scans, floods of connections, a device "
+                           "pretending to be your router, and whatever your own rules describe."
+                         : "NetWatch looks for port scans, floods of connections, and a device "
+                           "pretending to be your router. Add your own under Rules.");
 }
 
 static void set_summary(AlertsPage *self, unsigned attacks)
@@ -224,6 +237,9 @@ static void set_status(AlertsPage *self, CaptureStats stats)
         g_string_append_printf(text, " · your router is %s", self->router.address);
     else
         g_string_append(text, " · no router found");
+    if (self->rule_count)
+        g_string_append_printf(text, " · %u rule%s of your own", self->rule_count,
+                               self->rule_count == 1 ? "" : "s");
     if (stats.dropped)
         g_string_append_printf(text, " · %lu packets missed", stats.dropped);
     gtk_label_set_text(GTK_LABEL(self->status), text->str);
@@ -254,7 +270,7 @@ static void collect(AlertsPage *self)
         remove_oldest_card(self);
 
     gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-    gboolean visible = gtk_widget_get_mapped(GTK_WIDGET(self));
+    gboolean visible = gtk_widget_get_mapped(self->stack);
     unsigned attacks = 0, unseen = 0;
     for (size_t i = 0; i < n; i++) {
         Card *card = i < self->cards->len ? g_ptr_array_index(self->cards, i)
@@ -338,7 +354,7 @@ static gboolean check_router(gpointer data)
 
 static void start(AlertsPage *self)
 {
-    char error[CAPTURE_ERROR_LEN];
+    char error[CAPTURE_ERROR_LEN], filter[ATTACK_FILTER_LEN];
     Router router;
     GtkStringObject *item = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(self->device));
 
@@ -346,7 +362,8 @@ static void start(AlertsPage *self)
         return;
     router_find(&router);
     use_router(self, &router);
-    switch (capture_start(gtk_string_object_get_string(item), attack_watch_filter, on_packet, self,
+    attack_watch_filter(self->watch, filter); /* nothing is capturing, so no lock */
+    switch (capture_start(gtk_string_object_get_string(item), filter, on_packet, self,
                           &self->capture, error)) {
     case CAPTURE_OK:
         break;
@@ -373,6 +390,27 @@ static void on_button(AlertsPage *self)
         start(self);
 }
 
+static void use_rules(AlertsPage *self)
+{
+    RuleSet *rules = rules_view_read(RULES_VIEW(self->rules));
+    self->rule_count = (guint)rules_count(rules);
+    g_mutex_lock(&self->lock);
+    attack_watch_set_rules(self->watch, rules);
+    g_mutex_unlock(&self->lock);
+}
+
+static void on_rules_saved(AlertsPage *self)
+{
+    gboolean watching = self->capture != NULL;
+    if (watching) /* other rules can need other packets */
+        stop(self);
+    use_rules(self);
+    if (watching)
+        start(self);
+    else if (self->cards->len == 0)
+        show_empty(self);
+}
+
 static void on_clear(AlertsPage *self)
 {
     g_mutex_lock(&self->lock);
@@ -393,6 +431,7 @@ void alerts_page_set_narrow(AlertsPage *self, gboolean narrow)
                                    narrow ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
     gtk_widget_set_visible(self->hint, !narrow);
     gtk_widget_set_hexpand(self->button, narrow);
+    rules_view_set_narrow(RULES_VIEW(self->rules), narrow);
 }
 
 /* ---- Layout ---- */
@@ -505,14 +544,30 @@ static void alerts_page_init(AlertsPage *self)
     gtk_box_append(GTK_BOX(panel), self->status);
     gtk_box_append(GTK_BOX(panel), self->stack);
 
+    GtkWidget *watch = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_box_append(GTK_BOX(watch), build_controls(self, error));
+    gtk_box_append(GTK_BOX(watch), panel);
+    self->rules = rules_view_new();
+    g_signal_connect_swapped(self->rules, "saved", G_CALLBACK(on_rules_saved), self);
+
+    GtkWidget *views = gtk_stack_new();
+    gtk_stack_add_titled(GTK_STACK(views), watch, "watch", "Live alerts");
+    gtk_stack_add_titled(GTK_STACK(views), self->rules, "rules", "Rules");
+    GtkWidget *switcher = gtk_stack_switcher_new();
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(views));
+    gtk_widget_remove_css_class(switcher, "linked");
+    gtk_widget_add_css_class(switcher, "segments");
+    gtk_widget_set_halign(switcher, GTK_ALIGN_START);
+
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_set_margin_top(box, 4);
     gtk_widget_set_margin_bottom(box, 16);
     gtk_widget_set_margin_start(box, 16);
     gtk_widget_set_margin_end(box, 16);
-    gtk_box_append(GTK_BOX(box), build_controls(self, error));
-    gtk_box_append(GTK_BOX(box), panel);
+    gtk_box_append(GTK_BOX(box), switcher);
+    gtk_box_append(GTK_BOX(box), views);
     adw_bin_set_child(ADW_BIN(self), box);
+    use_rules(self);
 
     set_running(self, FALSE);
     set_summary(self, 0);

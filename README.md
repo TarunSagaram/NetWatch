@@ -1,6 +1,6 @@
 # NetWatch
 
-A network security tool for Windows and Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, warns you when someone attacks this computer, and shows which websites it contacts and whether they are secure, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
+A network security tool for Windows and Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, warns you when someone attacks this computer or when traffic matches detection rules you write, and shows which websites it contacts and whether they are secure, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
 ![A finished scan: a map of all ports, and the open ones with their software and number of known flaws](docs/screenshot-dark.png)
 
@@ -18,7 +18,9 @@ A network security tool for Windows and Linux, written in C. It scans for open p
 
 ![Live packet list with the raw bytes of one packet](docs/screenshot-packets.png)
 
-![Alerts for a port scan, a connection flood and a fake router](docs/screenshot-alerts.png)
+![Alerts for a port scan, a connection flood, a fake router and a rule of the user's own](docs/screenshot-alerts.png)
+
+![The rule editor, with four rules and two lines it does not support](docs/screenshot-rules.png)
 
 ![The sites this computer contacts, found in DNS lookups and HTTPS connections](docs/screenshot-sites.png)
 
@@ -88,6 +90,39 @@ Watches live traffic and warns about three attacks, on a page whose tab counts t
 
 It cannot see everything: slower scans, UDP scans and fake routers over IPv6 raise no alert. If an impostor was already in place when you started watching, NetWatch reports the real router as the second device.
 
+### Detection rules
+
+Under **Alerts**, **Rules** is where you write your own, in the style of [Snort](https://www.snort.org/). NetWatch checks live traffic against them next to its built-in alerts. This one warns about any attempt to open a Telnet connection to a computer at home:
+
+```
+alert tcp any any -> $HOME_NET 23 (msg:"Telnet connection attempt"; flags:S; sid:1000001; rev:1;)
+```
+
+**This is a small part of Snort, not a replacement for it.** NetWatch has its own rule reader, contains no Snort code, and only warns: it never blocks traffic. This is all that it understands:
+
+| Part of a rule | Supported |
+| --- | --- |
+| Action | `alert` |
+| Protocol | `tcp`, `udp`, `icmp` (IPv4 and IPv6), `ip` |
+| Addresses | `any`, an IPv4 or IPv6 address, a network such as `192.168.1.0/24`, lists in `[ ]`, `!` |
+| Ports | `any`, a port, ranges such as `1:1024`, `:1024` and `1024:`, lists in `[ ]`, `!` |
+| Direction | `->` and `<>` |
+| Variables | `var`, `ipvar` and `portvar`. Unless you set it, `$HOME_NET` is all private, link-local and loopback addresses, and `$EXTERNAL_NET` everything else. |
+| Payload | `content` with `!`, <code>&#124;hex&#124;</code>, `nocase`, `offset`, `depth`, `distance` and `within`, written the Snort 2 or the Snort 3 way; `dsize` |
+| Headers | `flags` (F, S, R, P, A, U, 0, with `+`, `*`, `!` and a mask), `itype`, `icode` |
+| Connection | `flow` with `to_server`, `to_client`, `from_server`, `from_client`, `established`, `not_established` and `stateless`, for TCP |
+| Rate | `detection_filter`, `threshold` |
+| Description | `msg`, `sid`. `rev`, `gid`, `priority`, `classtype`, `reference` and `metadata` are accepted but change nothing, and neither do `fast_pattern` and `rawbytes`. |
+
+- **No silent gaps.** A rule that uses anything else, such as `pcre`, `byte_test` or `http_uri`, is skipped and listed with its line and the reason. The other rules keep working. Most rules published for Snort use such options.
+- **One packet at a time.** Snort puts connections back together before it looks for text. NetWatch does not, so it misses text that is split over two packets. Nor can it read encrypted traffic.
+- **`flow` needs the start of a connection.** It never matches connections that were already open when watching began.
+- **Rates count from the first match.** After the given number of seconds, counting starts over.
+- **Rules see all traffic, also NetWatch's own.** Matches caused by a scan you started are marked as such and not counted. Those caused by a search on the map are counted.
+- **Repeats share an alert.** Matches between the same two addresses add to one alert until 30 seconds pass without any.
+
+The rules are kept in `netwatch/local.rules` in your settings folder: `~/.config` on Linux, `%LOCALAPPDATA%` on Windows.
+
 ### Websites
 
 - **Sites contacted.** A live list of the sites that programs look up in DNS and connect to over HTTPS. HTTPS hides what is sent, but the first message of a connection usually still names the site in the clear.
@@ -139,12 +174,12 @@ The sniffer, the alerts, the list of sites and listening on the map also need th
 make test
 ```
 
-The tests need no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS and DHCP messages, HTTPS connections and certificates get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. On Linux they run with AddressSanitizer and UndefinedBehaviorSanitizer.
+The tests need no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS and DHCP messages, HTTPS connections, certificates and detection rules get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. On Linux they run with AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ### Trying the attacks (Linux)
 
 ```bash
-make test-live   # plays each attack and checks that the right alert is raised
+make test-live   # plays each attack and checks that the right alert is raised, also by rules
 make demo        # opens NetWatch and repeats the attacks while you watch
 make demo-map    # opens NetWatch in a pretend home network, to try the map
 ```
@@ -176,7 +211,9 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/scan_watch.c` | Works out each port's result from the packets seen. |
 | `src/attack_watch.c` | Spots attacks in the packets and words the alerts. No GUI code. |
 | `src/router_linux.c` | Asks Linux which router this computer uses. `lan_windows.c` does so on Windows. |
+| `src/rules.c` | Reads the user's detection rules and finds the packets that match. No GUI code. |
 | `src/alerts_page.c` | The alerts screen. |
+| `src/rules_view.c` | The editor for the rules. |
 | `src/sniffer_page.c` | The sniffer screen, made of `packet_view.c` and `scan_view.c`. |
 | `src/websites_page.c` | The websites screen, made of `site_view.c` and `certificate_view.c`. |
 | `src/site_names.c` | Reads site names from DNS messages and the start of HTTPS connections. |

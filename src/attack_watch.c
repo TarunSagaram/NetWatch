@@ -45,6 +45,7 @@ typedef struct {
 struct AttackWatch {
     Prober probers[SCAN_BUCKETS][WAYS];
     Service services[FLOOD_BUCKETS][WAYS];
+    RuleSet *rules; /* may be NULL */
     Entry entries[ALERT_MAX];
     size_t count;
     unsigned next_id;
@@ -62,9 +63,15 @@ struct AttackWatch {
 
 /* Ordinary TCP packets, those with ACK but not SYN, are most of the traffic and
  * say nothing about attacks. tcp[] only works for IPv4, hence the ip6 part. */
-const char attack_watch_filter[] =
+static const char attack_filter[] =
     "arp or (tcp and tcp[13] & 0x12 != 0x10) or "
     "(ip6 and not udp and not icmp6 and (ip6[6] != 6 or ip6[53] & 0x12 != 0x10))";
+
+void attack_watch_filter(const AttackWatch *w, char text[ATTACK_FILTER_LEN])
+{
+    const char *more = w->rules ? rules_filter(w->rules) : "";
+    snprintf(text, ATTACK_FILTER_LEN, "%s%s%s", attack_filter, *more ? " or " : "", more);
+}
 
 AttackWatch *attack_watch_new(void)
 {
@@ -90,7 +97,14 @@ void attack_watch_free(AttackWatch *w)
     if (!w)
         return;
     attack_watch_clear(w);
+    rules_free(w->rules);
     free(w);
+}
+
+void attack_watch_set_rules(AttackWatch *w, RuleSet *rules)
+{
+    rules_free(w->rules);
+    w->rules = rules;
 }
 
 static uint32_t hash(uint32_t h, const char *text)
@@ -362,9 +376,49 @@ static void watch_router(AttackWatch *w, const PacketInfo *info)
     touch(w, e);
 }
 
+/* ---- The user's rules ---- */
+
+/* Repeats between the same two addresses add to one alert. When a rule matches for
+ * many addresses, which a sender can fake, the later ones share a single alert, or
+ * they would push all others out of the list. */
+static void on_rule(const RuleName *rule, const PacketInfo *info, void *user)
+{
+    AttackWatch *w = user;
+    Entry *same = NULL, *shared = NULL;
+    int pairs = 0;
+
+    for (size_t i = w->count; i-- > 0 && !same;) {
+        Entry *e = &w->entries[i];
+        const Alert *a = &e->alert;
+        if (a->kind != ALERT_RULE || a->rule.sid != rule->sid || !active(w, e) ||
+            strcmp(a->rule.message, rule->message))
+            continue;
+        pairs++;
+        if (!a->source[0])
+            shared = e;
+        else if (!strcmp(a->source, info->src) && !strcmp(a->target, info->dst))
+            same = e;
+    }
+    Entry *e = same ? same : shared;
+    if (!e) {
+        bool share = pairs >= RULE_PAIRS;
+        e = add_alert(w, ALERT_RULE, share ? "" : info->src, share ? "" : info->dst);
+        e->alert.rule = *rule;
+        e->alert.protocol = info->protocol;
+        e->alert.port = info->dst_port;
+    }
+    if (e->alert.port != info->dst_port)
+        e->alert.port = 0;
+    if (e->alert.protocol != info->protocol)
+        e->alert.protocol = PROTO_OTHER_IP;
+    e->alert.count++;
+    touch(w, e);
+}
+
 /* ---- Input and output ---- */
 
-void attack_watch_packet(AttackWatch *w, const PacketInfo *info, struct timeval time)
+void attack_watch_packet(AttackWatch *w, const PacketInfo *info, const uint8_t *data,
+                         struct timeval time)
 {
     int64_t wall = to_time(time);
     if (wall > w->wall) {
@@ -374,6 +428,8 @@ void attack_watch_packet(AttackWatch *w, const PacketInfo *info, struct timeval 
         w->wall = wall; /* the clock was set back; no telling how much time passed */
     }
 
+    if (w->rules)
+        rules_packet(w->rules, info, data, w->now, on_rule, w);
     if (info->protocol == PROTO_ARP) {
         watch_router(w, info);
         return;
@@ -413,6 +469,12 @@ void alert_title(const Alert *a, char *text, size_t size)
     case ALERT_ROUTER:
         snprintf(text, size, "Another device claims to be your router");
         break;
+    case ALERT_RULE:
+        if (a->rule.message[0])
+            snprintf(text, size, "%s", a->rule.message);
+        else
+            snprintf(text, size, "Your rule %u matched", (unsigned)a->rule.sid);
+        break;
     }
 }
 
@@ -424,7 +486,7 @@ static void mac_text(const uint8_t *mac, char text[18])
 
 void alert_detail(const Alert *a, char *text, size_t size)
 {
-    char known[18], claimed[18];
+    char known[18], claimed[18], port[16] = "", times[32] = "once";
 
     switch (a->kind) {
     case ALERT_SCAN:
@@ -450,6 +512,19 @@ void alert_detail(const Alert *a, char *text, size_t size)
                  "%s belonged to %s, but %s now claims it too. It may be reading your traffic. "
                  "Avoid signing in to anything on this network, unless you just replaced the "
                  "router.", a->target, known, claimed);
+        break;
+    case ALERT_RULE:
+        if (a->port)
+            snprintf(port, sizeof port, " port %u", a->port);
+        if (a->count > 1)
+            snprintf(times, sizeof times, "%lu times", a->count);
+        if (a->source[0])
+            snprintf(text, size, "From %s to %s%s, over %s. Your rule %u matched %s.", a->source,
+                     a->target, port, protocol_name(a->protocol), (unsigned)a->rule.sid, times);
+        else
+            snprintf(text, size,
+                     "Between many other addresses, which may be faked%s%s. Your rule %u matched "
+                     "%s.", a->port ? ", to" : "", port, (unsigned)a->rule.sid, times);
         break;
     }
 }

@@ -24,8 +24,8 @@ CAPTURE  = src/capture.c src/capture_$(SYSTEM).c src/decode.c
 
 GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c $(SCANNER) \
            src/sniffer_page.c src/packet_view.c src/scan_view.c src/table.c \
-           $(CAPTURE) src/scan_watch.c src/attack_watch.c \
-           src/alerts_page.c src/checker.c src/flaw_view.c \
+           $(CAPTURE) src/scan_watch.c src/attack_watch.c src/rules.c \
+           src/alerts_page.c src/rules_view.c src/checker.c src/flaw_view.c \
            src/nvd.c src/service_probe.c src/service.c src/flaws.c src/json.c \
            src/map_page.c src/network_map.c src/discover.c src/device_watch.c $(LAN) src/names.c \
            src/report.c src/report_pdf.c src/report_button.c \
@@ -33,7 +33,7 @@ GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c $(SCANNER) \
            src/certificate_view.c src/site_check.c src/tls_probe.c src/certificate.c \
            src/resources.c
 TESTS    = tests/test_scanner tests/test_decode tests/test_scan_watch \
-           tests/test_attack_watch tests/test_service tests/test_flaws tests/test_probe \
+           tests/test_attack_watch tests/test_rules tests/test_service tests/test_flaws tests/test_probe \
            tests/test_names tests/test_report \
            tests/test_site_watch tests/test_certificate tests/test_site_check \
            tests/test_device_watch
@@ -68,14 +68,20 @@ tests/test_scan_watch: tests/test_scan_watch.c src/scan_watch.c src/scan_watch.h
 	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
 	    tests/test_scan_watch.c src/scan_watch.c -o $@
 
-tests/test_attack_watch: tests/test_attack_watch.c src/attack_watch.c src/attack_watch.h src/decode.h
+tests/test_attack_watch: tests/test_attack_watch.c src/attack_watch.c src/attack_watch.h \
+                         src/rules.c src/rules.h src/decode.c src/decode.h
 	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
-	    tests/test_attack_watch.c src/attack_watch.c -o $@
+	    tests/test_attack_watch.c src/attack_watch.c src/rules.c src/decode.c -o $@ $(SOCKETS)
+
+tests/test_rules: tests/test_rules.c src/rules.c src/rules.h src/attack_watch.c \
+                  src/attack_watch.h src/decode.c src/decode.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_rules.c src/rules.c src/attack_watch.c src/decode.c -o $@ $(SOCKETS)
 
 # Plays real attacks inside a private network with no way out. See the file.
-tests/attack_lab: tests/attack_lab.c src/attack_watch.c $(CAPTURE) $(LAN) $(NET) \
+tests/attack_lab: tests/attack_lab.c src/attack_watch.c src/rules.c $(CAPTURE) $(LAN) $(NET) \
                   $(wildcard src/*.h)
-	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE tests/attack_lab.c src/attack_watch.c \
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE tests/attack_lab.c src/attack_watch.c src/rules.c \
 	    $(CAPTURE) $(LAN) $(NET) -o $@ $$(pkg-config --cflags --libs libpcap) -pthread
 
 # A pretend home network, also with no way out, for the network map.
@@ -145,6 +151,7 @@ test: $(TESTS)
 	./tests/test_decode
 	./tests/test_scan_watch
 	./tests/test_attack_watch
+	./tests/test_rules
 	./tests/test_service
 	./tests/test_flaws
 	./tests/test_probe

@@ -57,7 +57,9 @@ typedef struct {
     /* Which device on the same cable or Wi-Fi sent the packet. */
     bool has_link_mac;
     uint8_t link_mac[6];
-    /* What TCP or UDP carries. The offset counts from the start of the packet. */
+    bool has_icmp;
+    uint8_t icmp_type, icmp_code;
+    /* What TCP, UDP or ICMP carries. The offset counts from the start of the packet. */
     uint32_t tcp_seq;
     uint32_t payload_offset;
     uint32_t payload_length;
