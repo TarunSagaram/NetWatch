@@ -1,4 +1,5 @@
 #include "alerts_page.h"
+#include "map_page.h"
 #include "scanner_page.h"
 #include "sniffer_page.h"
 
@@ -8,6 +9,8 @@ typedef struct {
     ScannerPage *scanner;
     SnifferPage *sniffer;
     AlertsPage *alerts;
+    MapPage *map;
+    AdwViewStack *stack;
     AdwHeaderBar *header;
     AdwViewSwitcher *switcher; /* in the header when wide */
     AdwViewSwitcherBar *bar;   /* at the bottom when narrow */
@@ -18,6 +21,7 @@ static void set_narrow(Pages *pages, gboolean narrow)
     scanner_page_set_narrow(pages->scanner, narrow);
     sniffer_page_set_narrow(pages->sniffer, narrow);
     alerts_page_set_narrow(pages->alerts, narrow);
+    map_page_set_narrow(pages->map, narrow);
     adw_header_bar_set_title_widget(pages->header,
                                     narrow ? NULL : GTK_WIDGET(pages->switcher));
     adw_view_switcher_bar_set_reveal(pages->bar, narrow);
@@ -33,6 +37,13 @@ static void on_wide(AdwBreakpoint *bp, gpointer pages)
 {
     (void)bp;
     set_narrow(pages, FALSE);
+}
+
+/* A device on the map is to be scanned. */
+static void on_scan_device(Pages *pages, const char *address)
+{
+    adw_view_stack_set_visible_child_name(pages->stack, "scanner");
+    scanner_page_scan(pages->scanner, address);
 }
 
 static void pages_free(gpointer data)
@@ -62,6 +73,9 @@ static void on_activate(GtkApplication *app, gpointer data)
     adw_view_stack_add_titled_with_icon(stack, scanner, "scanner", "Scanner",
                                         "network-wired-symbolic");
 
+    GtkWidget *map = map_page_new();
+    adw_view_stack_add_titled_with_icon(stack, map, "map", "Map", "network-workgroup-symbolic");
+
     GtkWidget *sniffer = sniffer_page_new();
     adw_view_stack_add_titled_with_icon(stack, sniffer, "sniffer", "Sniffer",
                                         "network-transmit-receive-symbolic");
@@ -84,6 +98,9 @@ static void on_activate(GtkApplication *app, gpointer data)
     pages->scanner = SCANNER_PAGE(scanner);
     pages->sniffer = SNIFFER_PAGE(sniffer);
     pages->alerts = ALERTS_PAGE(alerts);
+    pages->map = MAP_PAGE(map);
+    pages->stack = stack;
+    g_signal_connect_swapped(map, "scan-device", G_CALLBACK(on_scan_device), pages);
     pages->header = ADW_HEADER_BAR(header);
     pages->switcher = g_object_ref_sink(ADW_VIEW_SWITCHER(switcher));
     pages->bar = ADW_VIEW_SWITCHER_BAR(bar);

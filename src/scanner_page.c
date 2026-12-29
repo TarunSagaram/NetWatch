@@ -4,6 +4,7 @@
 #include "flaw_view.h"
 #include "nvd.h"
 #include "port_map.h"
+#include "report_button.h"
 #include "scanner.h"
 #include "table.h"
 
@@ -165,7 +166,7 @@ struct _ScannerPage {
     GtkWidget *headline, *status, *map;
     GtkWidget *stat_open, *stat_closed, *stat_filtered, *stat_time;
     GtkWidget *check_flaws; /* the switch */
-    GtkWidget *results, *empty, *table, *checks;
+    GtkWidget *results, *empty, *table, *checks, *report;
     GtkWidget *panels, *details, *details_title; /* the list, or one port */
     GtkColumnViewColumn *latency;
     GListStore *rows;
@@ -178,6 +179,8 @@ struct _ScannerPage {
     gint64 started_us;
     guint total;
     gboolean announced; /* "scan-started" was emitted for this job */
+    char *next_target;  /* to scan once this job has stopped, or NULL */
+    ReportScan scanned; /* the finished scan, without its ports; owns its texts */
 };
 G_DEFINE_FINAL_TYPE(ScannerPage, scanner_page, ADW_TYPE_BIN)
 
@@ -249,6 +252,14 @@ static void set_checks(ScannerPage *self, const char *text)
     gtk_widget_set_visible(self->checks, text[0] != '\0');
 }
 
+static void forget_scan(ScannerPage *self)
+{
+    g_free((char *)self->scanned.target);
+    g_free((char *)self->scanned.address);
+    g_clear_pointer(&self->scanned.when, g_date_time_unref);
+    self->scanned = (ReportScan){ 0 };
+}
+
 /* Puts the page back to "nothing scanned yet" for the chosen range. */
 static void show_ready(ScannerPage *self)
 {
@@ -257,6 +268,8 @@ static void show_ready(ScannerPage *self)
     set_asking(self, 0);
     show_list(self);
     set_checks(self, "");
+    forget_scan(self);
+    gtk_widget_set_sensitive(self->report, FALSE);
     get_range(self, &first, &last);
     port_map_reset(PORT_MAP(self->map), first, last);
     g_list_store_remove_all(self->rows);
@@ -372,6 +385,64 @@ static void check_open_ports(ScannerPage *self, const Job *job)
     show_progress(self);
 }
 
+/* ---- Saving a report ---- */
+
+static void remember_scan(ScannerPage *self, const Job *job, gboolean stopped)
+{
+    forget_scan(self);
+    self->scanned = (ReportScan){
+        .target = g_strdup(job->host), .address = g_strdup(job->address),
+        .when = g_date_time_new_now_local(),
+        .seconds = (g_get_monotonic_time() - self->started_us) / 1e6,
+        .first = job->config.first_port, .last = job->config.last_port,
+        .open = job->counts[PORT_OPEN], .closed = job->counts[PORT_CLOSED],
+        .filtered = job->counts[PORT_FILTERED], .failed = job->counts[PORT_FAILED],
+        .stopped = stopped,
+    };
+    gtk_widget_set_sensitive(self->report, TRUE);
+}
+
+static int compare_report_ports(gconstpointer a, gconstpointer b)
+{
+    return (int)((const ReportPort *)a)->port - (int)((const ReportPort *)b)->port;
+}
+
+static GBytes *on_make_report(gboolean pdf, gpointer data)
+{
+    ScannerPage *self = data;
+    GArray *ports = g_array_new(FALSE, FALSE, sizeof(ReportPort));
+    GListModel *rows = G_LIST_MODEL(self->rows);
+    PortRow *row;
+    for (guint i = 0; (row = g_list_model_get_item(rows, i)); i++) {
+        ReportPort port = { .port = row->port, .latency_ms = row->latency_ms,
+                            .usual = row->usual, .check = row->check,
+                            .checking = row->checking };
+        g_array_append_val(ports, port);
+        g_object_unref(row); /* the store keeps it */
+    }
+    g_array_sort(ports, compare_report_ports);
+    ReportScan scan = self->scanned;
+    scan.ports = (ReportPort *)ports->data;
+    scan.n_ports = ports->len;
+    GBytes *report = pdf ? report_pdf(&scan) : report_html(&scan);
+    g_array_unref(ports);
+    return report;
+}
+
+static void on_report_saved(const char *message, gpointer data)
+{
+    set_checks(data, message);
+}
+
+static char *on_name_report(gpointer data)
+{
+    ScannerPage *self = data;
+    char *date = g_date_time_format(self->scanned.when, "%Y-%m-%d");
+    char *name = g_strdup_printf("NetWatch %s %s", self->scanned.target, date);
+    g_free(date);
+    return name;
+}
+
 static void finish(ScannerPage *self, unsigned done)
 {
     Job *job = g_steal_pointer(&self->job);
@@ -396,6 +467,8 @@ static void finish(ScannerPage *self, unsigned done)
             show_empty(self, stopped ? "No open ports were found before the scan stopped."
                                      : "No port in this range accepted a connection.");
     }
+    if (!job->error)
+        remember_scan(self, job, stopped);
     /* After the scan, so that these connections don't slow it down or show up
      * among the packets that decided each port's result. */
     if (!job->error && !stopped)
@@ -404,6 +477,11 @@ static void finish(ScannerPage *self, unsigned done)
     set_running(self, FALSE);
     if (self->announced)
         g_signal_emit(self, signals[SCAN_FINISHED], 0);
+    if (self->next_target) {
+        char *next = g_steal_pointer(&self->next_target);
+        scanner_page_scan(self, next);
+        g_free(next);
+    }
 }
 
 static void add_open_ports(ScannerPage *self, const GArray *found)
@@ -498,6 +576,19 @@ static void start(ScannerPage *self)
                           gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(self->timeout)));
     self->refresh_id = g_timeout_add(REFRESH_MS, refresh, self);
     g_free(host);
+}
+
+void scanner_page_scan(ScannerPage *self, const char *address)
+{
+    if (!self->job) {
+        gtk_editable_set_text(GTK_EDITABLE(self->target), address);
+        start(self);
+        return;
+    }
+    char *next = g_strdup(address);
+    g_free(self->next_target);
+    self->next_target = next;
+    atomic_store(&self->job->cancel, true);
 }
 
 static void on_button(ScannerPage *self)
@@ -886,7 +977,13 @@ static GtkWidget *build_results_panel(ScannerPage *self)
     self->checks = label_new("", "dim-label");
     gtk_label_set_wrap(GTK_LABEL(self->checks), TRUE);
 
-    gtk_box_append(GTK_BOX(list), label_new("Open ports", "panel-title"));
+    GtkWidget *heading = box_new(GTK_ORIENTATION_HORIZONTAL, 10, NULL);
+    GtkWidget *title = label_new("Open ports", "panel-title");
+    gtk_widget_set_hexpand(title, TRUE);
+    self->report = report_button_new(on_make_report, on_name_report, on_report_saved, self);
+    gtk_box_append(GTK_BOX(heading), title);
+    gtk_box_append(GTK_BOX(heading), self->report);
+    gtk_box_append(GTK_BOX(list), heading);
     gtk_box_append(GTK_BOX(list), self->checks);
     gtk_box_append(GTK_BOX(list), self->results);
     gtk_box_append(GTK_BOX(list), note);
@@ -940,6 +1037,8 @@ static void scanner_page_dispose(GObject *object)
     g_clear_pointer(&self->checker, checker_cancel);
     g_clear_object(&self->shown);
     g_clear_object(&self->rows);
+    g_clear_pointer(&self->next_target, g_free);
+    forget_scan(self);
     G_OBJECT_CLASS(scanner_page_parent_class)->dispose(object);
 }
 

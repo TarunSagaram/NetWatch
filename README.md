@@ -1,12 +1,16 @@
 # NetWatch
 
-A network security tool for Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, shows the packets behind each result, and warns you when someone attacks this computer, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
+A network security tool for Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, and warns you when someone attacks this computer, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
 ![A finished scan: a map of all ports, and the open ones with their software and number of known flaws](docs/screenshot-dark.png)
 
 ![The known flaws of one port, the most pressing first](docs/screenshot-flaws.png)
 
 <img src="docs/screenshot-narrow.png" width="300" alt="The same window at phone width in the light theme">
+
+![A map of a pretend home network, with one device chosen](docs/screenshot-map.png)
+
+![A security report with its risk rating](docs/screenshot-report.png)
 
 ![The packets that decided each port's result](docs/screenshot-scan-replies.png)
 
@@ -35,6 +39,23 @@ A network security tool for Linux, written in C. It scans for open ports and loo
 A name with a question mark is only the usual service for that port number. A listed flaw means that the version is affected, not that the check tried to exploit it.
 
 This product uses the NVD API but is not endorsed or certified by the NVD.
+
+### Security report
+
+**Save report** turns a finished scan into a web page or a PDF with a risk rating, what was found, and what to do about it.
+
+- **A rating you can check.** It is that of the most serious finding. Known flaws count by their severity in the database, or as Critical when one is used in real attacks. Services that are risky at any version count too, such as Telnet, or Redis without a password.
+- **Honest about gaps.** Each report lists what it can't tell, such as versions that weren't shown or a check that was cut short.
+- **One file.** The web page needs nothing else, prints well, and runs no scripts.
+
+### Network map
+
+- **Finds the devices on a network**, also ones that ignore every connection, by asking Linux which of them answered on the cable or Wi-Fi.
+- **Names, makers and open ports.** Names come from your router, from the devices themselves over mDNS, or from Windows computers over NetBIOS. Makers come from the hardware address. 19 telling ports are checked on each device, which is few enough not to look like a port scan.
+- **One click to a full scan** of any device on the map.
+- **No special rights needed.**
+
+It covers IPv4 networks of up to 1,024 addresses. What kind of device something is, such as a printer, is a guess from its open ports. Behind another router, only devices that answer connections are found, and their makers can't be seen. That includes the home network when NetWatch runs in WSL, which has a small network of its own.
 
 ### Sniffer
 
@@ -89,9 +110,10 @@ The tests need no GUI libraries and no special rights, and only contact the loca
 ```bash
 make test-live   # plays each attack and checks that the right alert is raised
 make demo        # opens NetWatch and repeats the attacks while you watch
+make demo-map    # opens NetWatch in a pretend home network, to try the map
 ```
 
-Both run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but do need libpcap, the `ip` command and a system that lets users create namespaces. In the demo, open **Alerts** and choose **Watch**.
+`make test-live` also searches the pretend home network and checks every device that is found. All of them run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but the attacks do need libpcap, the `ip` command and a system that lets users create namespaces. In the demo, open **Alerts** and choose **Watch**.
 
 ## How it works
 
@@ -106,6 +128,11 @@ Both run inside a private network that exists only in that program, with no rout
 | `src/flaws.c`, `src/json.c` | Read the database's replies. |
 | `src/checker.c` | Runs those steps in the background after a scan. |
 | `src/flaw_view.c` | The details of one port. |
+| `src/discover.c` | Finds the devices on a network. No GUI code. |
+| `src/lan.c`, `src/names.c` | Ask Linux about the local network, and devices for their names. |
+| `src/map_page.c`, `src/network_map.c` | The map screen, and the picture on it. |
+| `src/report.c`, `src/report_pdf.c` | Rate a scan and write the report as a web page or a PDF. |
+| `src/report_button.c` | The menu that saves it. |
 | `src/capture.c` | Captures packets with libpcap on its own thread. No GUI code. |
 | `src/decode.c` | Turns raw bytes into addresses, ports and flags, checking every length. |
 | `src/scan_watch.c` | Works out each port's result from the packets seen. |

@@ -22,6 +22,10 @@ G_DECLARE_FINAL_TYPE(ScannerPage, scanner_page, SCANNER, PAGE, AdwBin)
 
 GtkWidget *scanner_page_new(void);
 
+/* Scans this address with the chosen options, after stopping a scan that is
+ * still running. */
+void scanner_page_scan(ScannerPage *page, const char *address);
+
 /* Whether it is connecting to the open ports of the last scan again, to ask what
  * they run. */
 gboolean scanner_page_is_asking(ScannerPage *page);

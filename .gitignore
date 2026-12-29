@@ -6,7 +6,10 @@ tests/test_scan_watch
 tests/test_service
 tests/test_flaws
 tests/test_probe
+tests/test_names
+tests/test_report
 /NetWatch.exe
 /windows/launcher.o
 tests/test_attack_watch
 tests/attack_lab
+tests/home_lab
