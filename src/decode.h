@@ -50,6 +50,9 @@ typedef struct {
     char rejected_addr[ADDR_LEN];
     uint16_t rejected_src_port;
     uint16_t rejected_port;
+    /* For ARP: the hardware address that src says it has. */
+    bool has_arp_mac;
+    uint8_t arp_mac[6];
     bool truncated; /* the bytes ended before a header did */
     char summary[128];
 } PacketInfo;

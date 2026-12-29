@@ -88,7 +88,7 @@ struct _ScanView {
 
     GtkWidget *stack, *empty, *status;
     GtkWidget *counts[VERDICT_COUNT];
-    GtkColumnViewColumn *reply_column;
+    GtkColumnViewColumn *exchange_column, *reply_column;
     GtkSorter *result_sorter;
     GListStore *rows;
     StoryRow **row_of; /* by port number; the store owns the rows */
@@ -300,7 +300,7 @@ static GtkWidget *build_table(ScanView *self)
     GtkColumnView *cv = GTK_COLUMN_VIEW(view);
     GtkColumnViewColumn *port_column = table_add_column(cv, &port);
     GtkColumnViewColumn *result_column = table_add_column(cv, &result);
-    table_add_column(cv, &exchange);
+    self->exchange_column = table_add_column(cv, &exchange);
     self->reply_column = table_add_column(cv, &reply);
 
     GtkSorter *by_port = GTK_SORTER(gtk_custom_sorter_new(compare_port, NULL, NULL));
@@ -355,6 +355,8 @@ static GtkWidget *build_counts(ScanView *self)
 void scan_view_set_narrow(ScanView *self, gboolean narrow)
 {
     gtk_column_view_column_set_visible(self->reply_column, !narrow);
+    gtk_column_view_column_set_title(self->exchange_column,
+                                     narrow ? "Packets" : "What was sent and received");
 }
 
 static void scan_view_dispose(GObject *object)

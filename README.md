@@ -1,6 +1,6 @@
 # NetWatch
 
-A network security tool for Linux, written in C. It pairs a fast TCP port scanner with a packet sniffer that shows why each port got its result, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
+A network security tool for Linux, written in C. It pairs a fast TCP port scanner with a packet sniffer that shows why each port got its result, and warns you when someone attacks this computer, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
 ![A scan in progress: a map of all ports fills in while open ports are listed](docs/screenshot-dark.png)
 
@@ -9,6 +9,8 @@ A network security tool for Linux, written in C. It pairs a fast TCP port scanne
 ![The packets that decided each port's result](docs/screenshot-scan-replies.png)
 
 ![Live packet list with the raw bytes of one packet](docs/screenshot-packets.png)
+
+![Alerts for a port scan, a connection flood and a fake router](docs/screenshot-alerts.png)
 
 ## Features
 
@@ -30,6 +32,21 @@ A network security tool for Linux, written in C. It pairs a fast TCP port scanne
 - **Capture filters** in the same syntax as `tcpdump`, such as `tcp port 443`.
 - **Bounded memory.** The list keeps the newest 10,000 packets.
 
+### Alerts
+
+Watches live traffic and warns about three attacks, on a page whose tab counts the ones you have not seen:
+
+| Attack | Raised when |
+| --- | --- |
+| Port scan | One address tries 20 different TCP ports on a machine within 10 seconds. Covers SYN, FIN, NULL and Xmas scans. |
+| Connection flood | One port gets 500 connection attempts within 5 seconds, from any number of addresses, real or faked. |
+| Fake router (ARP spoofing) | A second hardware address answers for your router's IPv4 address. |
+
+- **Knows its own scans.** A scan you start in NetWatch is listed, but not counted as an attack.
+- **Fixed memory.** However much traffic arrives, the detector's tables do not grow, and a flood of faked addresses cannot push a running scan out of them.
+
+It cannot see everything: slower scans, UDP scans and fake routers over IPv6 raise no alert. If an impostor was already in place when you started watching, NetWatch reports the real router as the second device.
+
 ## Build and run
 
 Needs Ubuntu 24.04, Debian 13, or another distribution with libadwaita 1.4 or newer.
@@ -40,7 +57,7 @@ make
 ./netwatch
 ```
 
-The scanner needs no special rights. The sniffer does: Linux only lets trusted programs read network traffic. Allow this copy once, and again after each rebuild:
+The scanner needs no special rights. The sniffer and the alerts do: Linux only lets trusted programs read network traffic. Allow this copy once, and again after each rebuild:
 
 ```bash
 sudo setcap cap_net_raw+ep ./netwatch
@@ -56,6 +73,15 @@ make test
 
 The tests need no GUI libraries and no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
 
+### Trying the attacks
+
+```bash
+make test-live   # plays each attack and checks that the right alert is raised
+make demo        # opens NetWatch and repeats the attacks while you watch
+```
+
+Both run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but do need libpcap, the `ip` command and a system that lets users create namespaces. In the demo, open **Alerts** and choose **Watch**.
+
 ## How it works
 
 | File | Role |
@@ -66,6 +92,9 @@ The tests need no GUI libraries and no special rights, and only contact the loca
 | `src/capture.c` | Captures packets with libpcap on its own thread. No GUI code. |
 | `src/decode.c` | Turns raw bytes into addresses, ports and flags, checking every length. |
 | `src/scan_watch.c` | Works out each port's result from the packets seen. |
+| `src/attack_watch.c` | Spots attacks in the packets and words the alerts. No GUI code. |
+| `src/router.c` | Asks Linux which router this computer uses. |
+| `src/alerts_page.c` | The alerts screen. |
 | `src/sniffer_page.c` | The sniffer screen, made of `packet_view.c` and `scan_view.c`. |
 | `src/style.css` | The look, with dark colors in `style-dark.css`. |
 | `src/main.c` | Application window, which holds one page per tool. |

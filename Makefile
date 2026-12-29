@@ -5,8 +5,9 @@ GUI_PKGS = libadwaita-1 libpcap
 
 GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c src/scanner.c \
            src/sniffer_page.c src/packet_view.c src/scan_view.c src/table.c \
-           src/capture.c src/decode.c src/scan_watch.c src/resources.c
-TESTS    = tests/test_scanner tests/test_decode tests/test_scan_watch
+           src/capture.c src/decode.c src/scan_watch.c src/attack_watch.c \
+           src/alerts_page.c src/router.c src/resources.c
+TESTS    = tests/test_scanner tests/test_decode tests/test_scan_watch tests/test_attack_watch
 SANITIZE = -fsanitize=address,undefined
 
 all: netwatch
@@ -30,13 +31,30 @@ tests/test_scan_watch: tests/test_scan_watch.c src/scan_watch.c src/scan_watch.h
 	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
 	    tests/test_scan_watch.c src/scan_watch.c -o $@
 
+tests/test_attack_watch: tests/test_attack_watch.c src/attack_watch.c src/attack_watch.h src/decode.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_attack_watch.c src/attack_watch.c -o $@
+
+# Plays real attacks inside a private network with no way out. See the file.
+tests/attack_lab: tests/attack_lab.c src/attack_watch.c src/capture.c src/decode.c \
+                  src/router.c $(wildcard src/*.h)
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE tests/attack_lab.c src/attack_watch.c \
+	    src/capture.c src/decode.c src/router.c -o $@ $$(pkg-config --cflags --libs libpcap) -pthread
+
+test-live: tests/attack_lab
+	./tests/attack_lab
+
+demo: tests/attack_lab netwatch
+	./tests/attack_lab ./netwatch
+
 # These tests need no GUI libraries, no libpcap and no administrator rights.
 test: $(TESTS)
 	./tests/test_scanner
 	./tests/test_decode
 	./tests/test_scan_watch
+	./tests/test_attack_watch
 
 clean:
-	rm -f netwatch src/resources.c $(TESTS)
+	rm -f netwatch src/resources.c $(TESTS) tests/attack_lab
 
-.PHONY: all test clean
+.PHONY: all test test-live demo clean

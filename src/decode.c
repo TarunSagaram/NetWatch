@@ -268,6 +268,8 @@ static void decode_arp(Bytes b, PacketInfo *out)
     }
     inet_ntop(AF_INET, b.p + 14, out->src, sizeof out->src);
     inet_ntop(AF_INET, b.p + 24, out->dst, sizeof out->dst);
+    out->has_arp_mac = true;
+    memcpy(out->arp_mac, b.p + 8, sizeof out->arp_mac);
     if (be16(b.p + 6) == 1)
         summarize(out, "Who has %s? Tell %s", out->dst, out->src);
     else
