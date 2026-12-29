@@ -1,33 +1,53 @@
-# 🔍 GTK Port Scanner
+# Port Scanner
 
-A simple multithreaded TCP port scanner with a GUI built using **GTK** in C. This tool allows you to scan a range of ports on a target IP address and displays which ports are open, along with their service names (if available).
+A fast TCP port scanner for Linux, written in C, with a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
----
+![Scan results in the light theme](docs/screenshot-light.png)
 
-## 🖼️ Features
+<img src="docs/screenshot-narrow.png" width="300" alt="The same window at phone width in the dark theme">
 
-- GUI built using **GTK 3**
-- Multithreaded scanning for faster results
-- Displays **open ports** and their **service names**
-- Custom IP and port range input
-- Scrollable output window
+## Features
 
----
+- **Quick scans.** One thread drives up to 512 non-blocking connections through `epoll`. All 65,535 ports of localhost take about half a second (`make test` prints the time on your machine).
+- **Open, closed or filtered.** Refused connections are told apart from ports that never answer, with an adjustable timeout.
+- **Live results.** The window stays responsive, shows progress, and a scan can be stopped at any time.
+- **IPv4, IPv6 and hostnames.**
+- **Sortable results** with port, usual service and latency. Follows the system's light or dark theme.
 
-## 🛠️ Requirements
+"Usual service" is the name registered for the port number, not a check of what is really running there.
 
-Make sure you have the following dependencies installed on your Linux system:
+## Build and run
+
+Needs Ubuntu 24.04, Debian 13, or another distribution with libadwaita 1.4 or newer.
 
 ```bash
-sudo apt update
-sudo apt install libgtk-3-dev libpthread-stubs0-dev build-essential
-```
-TO COMPILE
-```bash
-gcc port_scanner.c -o port_scanner `pkg-config --cflags --libs gtk+-3.0` -lpthread
-```
-TO RUN
-```bash
-./port_scanner
+sudo apt install build-essential pkg-config libadwaita-1-dev
+make
+./port-scanner
 ```
 
+## Tests
+
+```bash
+make test
+```
+
+The engine tests need no GUI libraries and only contact the local machine. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
+
+## How it works
+
+| File | Role |
+| --- | --- |
+| `src/scanner.c` | Scan engine. No GUI code. |
+| `src/scanner_page.c` | The scanner screen. Runs the engine on a worker thread and collects results in batches. |
+| `src/main.c` | Application window, which holds one page per tool. |
+
+Details the engine takes care of:
+
+- All probes share one timeout, so a list in start order gives the next one to expire without a timer per port.
+- When file descriptors run out, it lowers its concurrency and retries the port instead of skipping it.
+- On localhost, TCP can connect a socket to itself and make a closed port look open. The engine detects this.
+
+## Responsible use
+
+Only scan systems you own or have permission to test.
