@@ -43,6 +43,8 @@ viewswitcher > button:checked, headerbar button.theme {
 }
 viewswitcher > button:checked { color: @accent_color; }
 headerbar button.theme { border-radius: 99px; min-width: 34px; min-height: 34px; padding: 0; }
+headerbar button.theme label { padding-right: 10px; }
+headerbar button.theme image { padding-left: 9px; padding-right: 9px; }
 windowcontrols > button > image {
   background-color: @button_color;
   box-shadow: inset 1px 1px 0 0 @lit_color, inset -1px -1px 0 0 @unlit_color;

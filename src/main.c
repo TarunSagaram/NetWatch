@@ -18,6 +18,7 @@ typedef struct {
     AdwHeaderBar *header;
     AdwViewSwitcher *switcher; /* in the header when wide */
     AdwViewSwitcherBar *bar;   /* at the bottom when narrow */
+    GtkWidget *theme;
 } Pages;
 
 static void set_narrow(Pages *pages, gboolean narrow)
@@ -30,6 +31,7 @@ static void set_narrow(Pages *pages, gboolean narrow)
     adw_header_bar_set_title_widget(pages->header,
                                     narrow ? NULL : GTK_WIDGET(pages->switcher));
     adw_view_switcher_bar_set_reveal(pages->bar, narrow);
+    theme_button_set_narrow(pages->theme, narrow);
 }
 
 static void on_narrow(AdwBreakpoint *bp, gpointer pages)
@@ -99,7 +101,8 @@ static void on_activate(GtkApplication *app, gpointer data)
                                         "web-browser-symbolic");
 
     GtkWidget *header = adw_header_bar_new();
-    adw_header_bar_pack_start(ADW_HEADER_BAR(header), theme_button_new());
+    GtkWidget *theme = theme_button_new();
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), theme);
     GtkWidget *switcher = adw_view_switcher_new();
     adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(switcher), stack);
     adw_view_switcher_set_policy(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_SWITCHER_POLICY_WIDE);
@@ -117,6 +120,7 @@ static void on_activate(GtkApplication *app, gpointer data)
     pages->header = ADW_HEADER_BAR(header);
     pages->switcher = g_object_ref_sink(ADW_VIEW_SWITCHER(switcher));
     pages->bar = ADW_VIEW_SWITCHER_BAR(bar);
+    pages->theme = theme;
     g_object_set_data_full(G_OBJECT(window), "pages", pages, pages_free);
     set_narrow(pages, FALSE);
 
@@ -127,7 +131,7 @@ static void on_activate(GtkApplication *app, gpointer data)
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(window), backdrop_new(view));
 
     AdwBreakpoint *bp =
-        adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 820px"));
+        adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 940px"));
     g_signal_connect(bp, "apply", G_CALLBACK(on_narrow), pages);
     g_signal_connect(bp, "unapply", G_CALLBACK(on_wide), pages);
     adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window), bp);

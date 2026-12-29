@@ -4,9 +4,11 @@ A network security tool for Windows and Linux, written in C. It scans for open p
 
 ![A finished scan: a map of all ports, and the open ones with their software and number of known flaws](docs/screenshot-dark.png)
 
+![The same page in light mode](docs/screenshot-light.png)
+
 ![The known flaws of one port, the most pressing first](docs/screenshot-flaws.png)
 
-<img src="docs/screenshot-narrow.png" width="300" alt="The same window at phone width in the light theme">
+<img src="docs/screenshot-narrow.png" width="300" alt="The same window at phone width in light mode">
 
 ![A map of a pretend home network, with one device chosen](docs/screenshot-map.png)
 
@@ -28,7 +30,7 @@ A network security tool for Windows and Linux, written in C. It scans for open p
 
 ## Features
 
-The window is dark, with a button at the top left for light mode. Your choice is remembered.
+The window is dark, with a **Light mode** button at the top left. Your choice is remembered.
 
 ### Scanner
 
@@ -225,7 +227,7 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/tls_probe.c` | Offers a server one kind of encryption at a time. |
 | `src/certificate.c` | Reads the dates, names, key and signature of a certificate. |
 | `src/style.css` | The look, with dark colors in `style-dark.css`. |
-| `src/backdrop.c` | The city skyline behind the window. |
+| `src/backdrop.c` | The city skyline behind the window, and the glass in front of it. |
 | `src/theme.c` | The button for light and dark mode, and the choice it remembers. |
 | `windows/package.sh` | Gathers the Windows app and its libraries in one folder. |
 | `src/main.c` | Application window, which holds one page per tool. |

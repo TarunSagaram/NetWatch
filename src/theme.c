@@ -54,13 +54,17 @@ static void on_clicked(void)
     save(dark);
 }
 
-/* Shows what a press leads to. */
+/* Names the mode that a press leads to. */
 static void update(GtkButton *button)
 {
+    AdwButtonContent *content = ADW_BUTTON_CONTENT(gtk_button_get_child(button));
     gboolean dark = adw_style_manager_get_dark(adw_style_manager_get_default());
     const char *text = dark ? "Switch to light mode" : "Switch to dark mode";
-    gtk_button_set_icon_name(button, dark ? "weather-clear-symbolic"
-                                          : "weather-clear-night-symbolic");
+    adw_button_content_set_icon_name(content, dark ? "weather-clear-symbolic"
+                                                   : "weather-clear-night-symbolic");
+    const char *name = dark ? "Light mode" : "Dark mode";
+    gboolean narrow = gtk_widget_has_css_class(GTK_WIDGET(button), "narrow");
+    adw_button_content_set_label(content, narrow ? "" : name);
     gtk_widget_set_tooltip_text(GTK_WIDGET(button), text);
     gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, text,
                                    -1);
@@ -69,10 +73,20 @@ static void update(GtkButton *button)
 GtkWidget *theme_button_new(void)
 {
     GtkWidget *button = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(button), adw_button_content_new());
     gtk_widget_add_css_class(button, "theme");
     g_signal_connect(button, "clicked", G_CALLBACK(on_clicked), NULL);
     g_signal_connect_object(adw_style_manager_get_default(), "notify::dark", G_CALLBACK(update),
                             button, G_CONNECT_SWAPPED);
     update(GTK_BUTTON(button));
     return button;
+}
+
+void theme_button_set_narrow(GtkWidget *button, gboolean narrow)
+{
+    if (narrow)
+        gtk_widget_add_css_class(button, "narrow");
+    else
+        gtk_widget_remove_css_class(button, "narrow");
+    update(GTK_BUTTON(button));
 }
