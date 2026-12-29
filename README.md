@@ -1,6 +1,6 @@
 # NetWatch
 
-A network security tool for Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, and warns you when someone attacks this computer, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
+A network security tool for Linux, written in C. It scans for open ports and looks up known security flaws in what it finds, maps the devices on your network, writes security reports, shows the packets behind each result, warns you when someone attacks this computer, and shows which websites it contacts and whether they are secure, in a GTK 4 / libadwaita window that adapts from desktop to phone width.
 
 ![A finished scan: a map of all ports, and the open ones with their software and number of known flaws](docs/screenshot-dark.png)
 
@@ -17,6 +17,10 @@ A network security tool for Linux, written in C. It scans for open ports and loo
 ![Live packet list with the raw bytes of one packet](docs/screenshot-packets.png)
 
 ![Alerts for a port scan, a connection flood and a fake router](docs/screenshot-alerts.png)
+
+![The sites this computer contacts, found in DNS lookups and HTTPS connections](docs/screenshot-sites.png)
+
+![A certificate check of a site with an expired certificate and outdated encryption](docs/screenshot-certificate.png)
 
 ## Features
 
@@ -79,6 +83,16 @@ Watches live traffic and warns about three attacks, on a page whose tab counts t
 
 It cannot see everything: slower scans, UDP scans and fake routers over IPv6 raise no alert. If an impostor was already in place when you started watching, NetWatch reports the real router as the second device.
 
+### Websites
+
+- **Sites contacted.** A live list of the sites that programs look up in DNS and connect to over HTTPS. HTTPS hides what is sent, but the first message of a connection usually still names the site in the clear.
+- **Handles split messages.** Modern browsers send a first message too large for one packet, so NetWatch puts the pieces back together before reading the name.
+- **Certificate check.** Choose a site from the list or type one. It flags certificates that are expired, about to expire, made for another site, self-signed or not vouched for by a trusted authority, and keys and signatures that are too weak.
+- **Encryption check.** Offers the server one kind of encryption at a time, from TLS 1.3 down to SSL 3.0, RC4, Triple DES and ciphers without real protection, and reports what it accepts. NetWatch writes these offers itself, because current TLS libraries no longer speak the old kinds.
+- **Honest about silence.** A check that gets no answer is reported as such, never as a pass.
+
+Some names stay hidden: DNS sent over HTTPS or TLS, sites that use Encrypted Client Hello, and connections over HTTP/3. A certificate that was withdrawn early is not detected, because that is not looked up.
+
 ## Build and run
 
 Needs Ubuntu 24.04, Debian 13, or another distribution with libadwaita 1.4 or newer.
@@ -89,7 +103,7 @@ make
 ./netwatch
 ```
 
-The scanner needs no special rights. The sniffer and the alerts do: Linux only lets trusted programs read network traffic. Allow this copy once, and again after each rebuild:
+The scanner and the certificate check need no special rights. The sniffer, the alerts and the list of sites do: Linux only lets trusted programs read network traffic. Allow this copy once, and again after each rebuild:
 
 ```bash
 sudo setcap cap_net_raw+ep ./netwatch
@@ -103,7 +117,7 @@ Anyone who can run that copy can then capture traffic with it.
 make test
 ```
 
-The tests need no GUI libraries and no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners and database replies get the same treatment. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
+The tests need no GUI libraries and no special rights, and only contact the local machine. The packet decoder is also fed 300,000 randomly damaged packets and every cut-short version of valid ones. Banners, database replies, DNS messages, HTTPS connections and certificates get the same treatment. The website check is also run against real servers on this machine, from TLS 1.3 only to badly outdated, if the `openssl` command is installed. They run with AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ### Trying the attacks
 
@@ -140,6 +154,12 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/router.c` | Asks Linux which router this computer uses. |
 | `src/alerts_page.c` | The alerts screen. |
 | `src/sniffer_page.c` | The sniffer screen, made of `packet_view.c` and `scan_view.c`. |
+| `src/websites_page.c` | The websites screen, made of `site_view.c` and `certificate_view.c`. |
+| `src/site_names.c` | Reads site names from DNS messages and the start of HTTPS connections. |
+| `src/site_watch.c` | Keeps the list of sites, and joins first messages that span several packets. |
+| `src/site_check.c` | Checks one website and explains the findings. |
+| `src/tls_probe.c` | Offers a server one kind of encryption at a time. |
+| `src/certificate.c` | Reads the dates, names, key and signature of a certificate. |
 | `src/style.css` | The look, with dark colors in `style-dark.css`. |
 | `src/main.c` | Application window, which holds one page per tool. |
 

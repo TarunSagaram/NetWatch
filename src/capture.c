@@ -38,6 +38,7 @@ static void on_packet(u_char *user, const struct pcap_pkthdr *header, const u_ch
     packet.raw_length = header->caplen < CAPTURE_RAW_BYTES ? header->caplen : CAPTURE_RAW_BYTES;
     memcpy(packet.raw, data, packet.raw_length);
     decode_packet(c->link_type, data, header->caplen, &packet.info);
+    packet.data = c->handler ? data : NULL;
 
     pthread_mutex_lock(&c->lock);
     c->stats.captured++;

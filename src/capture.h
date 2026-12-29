@@ -17,6 +17,7 @@ typedef struct {
     uint16_t raw_length;
     uint8_t raw[CAPTURE_RAW_BYTES];
     PacketInfo info;
+    const uint8_t *data; /* all captured bytes, but only inside a handler; else NULL */
 } CapturedPacket;
 
 typedef struct {

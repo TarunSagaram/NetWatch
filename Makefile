@@ -10,10 +10,13 @@ GUI_SRC  = src/main.c src/scanner_page.c src/port_map.c src/scanner.c \
            src/nvd.c src/service_probe.c src/service.c src/flaws.c src/json.c \
            src/map_page.c src/network_map.c src/discover.c src/lan.c src/names.c \
            src/report.c src/report_pdf.c src/report_button.c \
+           src/websites_page.c src/site_view.c src/site_watch.c src/site_names.c \
+           src/certificate_view.c src/site_check.c src/tls_probe.c src/certificate.c \
            src/resources.c
 TESTS    = tests/test_scanner tests/test_decode tests/test_scan_watch \
            tests/test_attack_watch tests/test_service tests/test_flaws tests/test_probe \
-           tests/test_names tests/test_report
+           tests/test_names tests/test_report \
+           tests/test_site_watch tests/test_certificate tests/test_site_check
 SANITIZE = -fsanitize=address,undefined
 
 all: netwatch
@@ -87,6 +90,21 @@ tests/test_report: tests/test_report.c src/report.c src/report_pdf.c src/report.
 	    tests/test_report.c src/report.c src/report_pdf.c src/flaws.c src/json.c \
 	    src/service.c -o $@ $$(pkg-config --cflags --libs gio-2.0 pangocairo cairo-pdf) -lm
 
+tests/test_site_watch: tests/test_site_watch.c src/site_watch.c src/site_watch.h \
+                       src/site_names.c src/site_names.h src/decode.c src/decode.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_site_watch.c src/site_watch.c src/site_names.c src/decode.c -o $@
+
+tests/test_certificate: tests/test_certificate.c src/certificate.c src/certificate.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_certificate.c src/certificate.c -o $@
+
+tests/test_site_check: tests/test_site_check.c src/site_check.c src/site_check.h \
+                       src/tls_probe.c src/tls_probe.h src/certificate.c src/certificate.h
+	$(CC) $(WARN) $(CFLAGS) -D_GNU_SOURCE $(SANITIZE) \
+	    tests/test_site_check.c src/site_check.c src/tls_probe.c src/certificate.c -o $@ \
+	    $$(pkg-config --cflags --libs gio-2.0) -pthread
+
 # These tests need no GUI libraries, no libpcap and no administrator rights.
 test: $(TESTS)
 	./tests/test_scanner
@@ -98,6 +116,9 @@ test: $(TESTS)
 	./tests/test_probe
 	./tests/test_names
 	./tests/test_report
+	./tests/test_site_watch
+	./tests/test_certificate
+	./tests/test_site_check
 
 clean:
 	rm -f netwatch src/resources.c $(TESTS) tests/attack_lab tests/home_lab

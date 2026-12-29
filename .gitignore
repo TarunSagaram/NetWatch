@@ -13,3 +13,6 @@ tests/test_report
 tests/test_attack_watch
 tests/attack_lab
 tests/home_lab
+tests/test_site_watch
+tests/test_certificate
+tests/test_site_check
