@@ -123,3 +123,23 @@
 }
 .hex, .hex text { background: none; }
 .hex { font-family: monospace; font-feature-settings: "tnum"; }
+
+/* Known flaws */
+.severity-critical, .severity-high { color: @signal_color; font-weight: 700; }
+.severity-medium { color: @filtered_color; font-weight: 700; }
+.severity-low { color: @tcp_color; font-weight: 700; }
+.severity-none { opacity: 0.7; }
+.flaw {
+  background-color: alpha(@window_fg_color, 0.05);
+  border-radius: 14px;
+  padding: 12px;
+}
+.badge {
+  background-color: alpha(currentColor, 0.14);
+  border-radius: 9px;
+  padding: 3px 9px;
+}
+.badge.severity-critical { background-color: @signal_color; color: @panel_color; }
+.flaw-link { min-height: 28px; padding: 0 8px; }
+.exploited { color: @signal_color; font-weight: 700; }
+.conditional { color: @filtered_color; font-weight: 700; }
