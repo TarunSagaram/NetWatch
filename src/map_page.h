@@ -1,7 +1,10 @@
 /*
  * The network map screen: finds the devices on a network and shows them.
  *
- * Signal "scan-device" (const char *address): the user wants a full scan of it.
+ * Signals:
+ *   "scan-device" (const char *address): the user wants a full scan of it
+ *   "search-started" (guint first, guint last): the addresses that are searched
+ *   "search-finished": also when it was stopped or failed
  */
 #ifndef MAP_PAGE_H
 #define MAP_PAGE_H

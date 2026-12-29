@@ -135,7 +135,7 @@ struct _MapPage {
 };
 G_DEFINE_FINAL_TYPE(MapPage, map_page, ADW_TYPE_BIN)
 
-static guint scan_device;
+static guint scan_device, search_started, search_finished;
 
 static void set_running(MapPage *self, gboolean running)
 {
@@ -641,6 +641,7 @@ static void finish(MapPage *self)
     gboolean stopped = atomic_load(&search->cancel);
     int error = search->error;
     search_free(search);
+    g_signal_emit(self, search_finished, 0);
     set_running(self, FALSE);
     self->refresh_id = 0;
 
@@ -724,6 +725,7 @@ static void start(MapPage *self)
     forget_found(self);
     set_running(self, TRUE);
     self->started_us = g_get_monotonic_time();
+    g_signal_emit(self, search_started, 0, range.first, range.last); /* before it sends */
     self->search = search_start(&range);
     self->refresh_id = g_timeout_add(REFRESH_MS, refresh, self);
     show_headline(self, "Searching");
@@ -971,6 +973,10 @@ static void map_page_class_init(MapPageClass *klass)
     G_OBJECT_CLASS(klass)->finalize = map_page_finalize;
     scan_device = g_signal_new("scan-device", MAP_TYPE_PAGE, G_SIGNAL_RUN_LAST, 0, NULL, NULL,
                                NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+    search_started = g_signal_new("search-started", MAP_TYPE_PAGE, G_SIGNAL_RUN_LAST, 0, NULL,
+                                  NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
+    search_finished = g_signal_new("search-finished", MAP_TYPE_PAGE, G_SIGNAL_RUN_LAST, 0, NULL,
+                                   NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void map_page_init(MapPage *self)

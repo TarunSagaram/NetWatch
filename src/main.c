@@ -89,6 +89,7 @@ static void on_activate(GtkApplication *app, gpointer data)
                         adw_view_stack_add_titled_with_icon(stack, alerts, "alerts", "Alerts",
                                                             "dialog-warning-symbolic"));
     alerts_page_follow_scans(ALERTS_PAGE(alerts), SCANNER_PAGE(scanner));
+    alerts_page_follow_searches(ALERTS_PAGE(alerts), MAP_PAGE(map));
 
     GtkWidget *websites = websites_page_new();
     adw_view_stack_add_titled_with_icon(stack, websites, "websites", "Websites",

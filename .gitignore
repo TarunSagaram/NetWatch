@@ -18,6 +18,7 @@ tests/test_site_watch
 tests/test_certificate
 tests/test_site_check
 tests/test_device_watch
+tests/test_search_traffic
 /windows/build/
 tests/*.exe
 /windows/NetWatch/

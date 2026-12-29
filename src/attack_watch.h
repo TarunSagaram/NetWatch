@@ -35,8 +35,9 @@ typedef struct {
     unsigned long count;   /* different ports, connection attempts, false claims or matches */
     unsigned sources;      /* flood only, at most FLOOD_SOURCES */
     uint8_t known_mac[MAC_LEN], claimed_mac[MAC_LEN]; /* router only */
-    RuleName rule;     /* rule only, like the next one */
+    RuleName rule;     /* rule only, like the next two */
     Protocol protocol;
+    bool by_search;    /* set off by this app's own search for devices */
     struct timeval first, last;
 } Alert;
 
@@ -51,6 +52,11 @@ void attack_watch_set_router(AttackWatch *watch, const char *address, const uint
 
 /* Takes over the rules, and frees the ones before. NULL is allowed. */
 void attack_watch_set_rules(AttackWatch *watch, RuleSet *rules);
+
+/* While this app searches for devices: tells whether a packet belongs to the search.
+ * Rules that such packets set off get alerts of their own. NULL when it is over. */
+typedef bool (*SearchCheck)(const PacketInfo *info, const uint8_t *data, void *user);
+void attack_watch_set_search(AttackWatch *watch, SearchCheck check, void *user);
 
 /* data is the whole packet that info describes. */
 void attack_watch_packet(AttackWatch *watch, const PacketInfo *info, const uint8_t *data,

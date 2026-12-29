@@ -7,12 +7,13 @@
 #include "lan.h"
 #include "router.h"
 #include "rules_view.h"
+#include "search_traffic.h"
 #include "table.h"
 
 #define REFRESH_MS 250
 #define ROUTER_CHECK_S 1
 #define ONGOING_S 3            /* an attack this recent is still happening */
-#define OWN_SCAN_GRACE_S 2     /* a finished scan's last packets may show up late */
+#define OWN_SCAN_GRACE_S 2     /* a finished scan's or search's last packets may show up late */
 
 /* One alert on screen. */
 typedef struct {
@@ -40,6 +41,8 @@ struct _AlertsPage {
 
     GMutex lock; /* the capture thread also uses the watch */
     AttackWatch *watch;
+    SearchTraffic search; /* what the map is searching */
+    gint64 search_until;  /* like own_until */
 };
 G_DEFINE_FINAL_TYPE(AlertsPage, alerts_page, ADW_TYPE_BIN)
 
@@ -52,7 +55,7 @@ static void on_packet(const CapturedPacket *packet, void *user)
     g_mutex_unlock(&self->lock);
 }
 
-/* ---- Telling our own scans apart ---- */
+/* ---- Telling our own scans and searches apart ---- */
 
 static gboolean is_own_scan(AlertsPage *self, const Alert *alert)
 {
@@ -101,6 +104,40 @@ void alerts_page_follow_scans(AlertsPage *self, ScannerPage *scanner)
                             G_CONNECT_SWAPPED);
 }
 
+/* Runs on the capture thread, inside attack_watch_packet() and so with the lock. */
+static bool is_own_search(const PacketInfo *info, const uint8_t *data, void *user)
+{
+    AlertsPage *self = user;
+    return (self->search_until == 0 || g_get_monotonic_time() < self->search_until) &&
+           search_traffic_has(&self->search, info, data);
+}
+
+static void on_search_started(AlertsPage *self, guint first, guint last)
+{
+    SearchTraffic search;
+    search_traffic_begin(&search, &(AddressRange){ first, last });
+    g_mutex_lock(&self->lock);
+    self->search = search;
+    self->search_until = 0;
+    attack_watch_set_search(self->watch, is_own_search, self);
+    g_mutex_unlock(&self->lock);
+}
+
+static void on_search_finished(AlertsPage *self)
+{
+    g_mutex_lock(&self->lock);
+    self->search_until = g_get_monotonic_time() + OWN_SCAN_GRACE_S * G_USEC_PER_SEC;
+    g_mutex_unlock(&self->lock);
+}
+
+void alerts_page_follow_searches(AlertsPage *self, MapPage *map)
+{
+    g_signal_connect_object(map, "search-started", G_CALLBACK(on_search_started), self,
+                            G_CONNECT_SWAPPED);
+    g_signal_connect_object(map, "search-finished", G_CALLBACK(on_search_finished), self,
+                            G_CONNECT_SWAPPED);
+}
+
 /* ---- Cards ---- */
 
 static GtkWidget *wrapped_label(const char *css_class)
@@ -124,7 +161,7 @@ static Card *add_card(AlertsPage *self, const Alert *alert)
     };
     Card *card = g_new0(Card, 1);
     card->id = alert->id;
-    card->own = is_own_scan(self, alert);
+    card->own = alert->by_search || is_own_scan(self, alert);
 
     GtkWidget *icon = gtk_image_new_from_icon_name(icons[alert->kind]);
     gtk_widget_add_css_class(icon, "alert-icon");
@@ -166,7 +203,7 @@ static void update_card(AlertsPage *self, Card *card, const Alert *alert, gint64
         alert_title(alert, text, sizeof text);
         gtk_label_set_text(GTK_LABEL(card->title), text);
         alert_detail(alert, text, sizeof text);
-        if (card->own)
+        if (card->own && !alert->by_search)
             g_strlcat(text, " NetWatch's own scan set this off.", sizeof text);
     }
     gtk_label_set_text(GTK_LABEL(card->detail), text);

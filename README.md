@@ -118,7 +118,7 @@ alert tcp any any -> $HOME_NET 23 (msg:"Telnet connection attempt"; flags:S; sid
 - **One packet at a time.** Snort puts connections back together before it looks for text. NetWatch does not, so it misses text that is split over two packets. Nor can it read encrypted traffic.
 - **`flow` needs the start of a connection.** It never matches connections that were already open when watching began.
 - **Rates count from the first match.** After the given number of seconds, counting starts over.
-- **Rules see all traffic, also NetWatch's own.** Matches caused by a scan you started are marked as such and not counted. Those caused by a search on the map are counted.
+- **Rules see all traffic, also NetWatch's own.** Matches caused by a scan you started, or by a search on the map, are marked as such and not counted. Someone who connects to this computer during a search still counts.
 - **Repeats share an alert.** Matches between the same two addresses add to one alert until 30 seconds pass without any.
 
 The rules are kept in `netwatch/local.rules` in your settings folder: `~/.config` on Linux, `%LOCALAPPDATA%` on Windows.
@@ -184,7 +184,7 @@ make demo        # opens NetWatch and repeats the attacks while you watch
 make demo-map    # opens NetWatch in a pretend home network, to try the map
 ```
 
-`make test-live` also listens to the pretend home network, checks that nothing was sent meanwhile, then searches it and checks every device that is found. All of them run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but they do need libpcap, the `ip` command and a system that lets users create namespaces. In `make demo`, open **Alerts** and choose **Watch**. In `make demo-map`, open **Map** and choose **Listen** or **Find devices**.
+`make test-live` also listens to the pretend home network, checks that nothing was sent meanwhile, then searches it, checks every device that is found, and checks that none of the search's own packets count as an alert. All of them run inside a private network that exists only in that program, with no route to a real one, so nothing is sent to any other device. They need no administrator rights, but they do need libpcap, the `ip` command and a system that lets users create namespaces. In `make demo`, open **Alerts** and choose **Watch**. In `make demo-map`, open **Map** and choose **Listen** or **Find devices**.
 
 ## How it works
 
@@ -202,6 +202,7 @@ make demo-map    # opens NetWatch in a pretend home network, to try the map
 | `src/flaw_view.c` | The details of one port. |
 | `src/discover.c` | Finds the devices on a network. No GUI code. |
 | `src/device_watch.c` | Learns which devices are there from captured ARP, DHCP and mDNS packets. No GUI code. |
+| `src/search_traffic.c` | Tells the packets of such a search from those of others, for the alerts. |
 | `src/lan.c`, `src/names.c` | Ask the system about the local network (`lan_linux.c`, `lan_windows.c`), and devices for their names. |
 | `src/map_page.c`, `src/network_map.c` | The map screen, and the picture on it. |
 | `src/report.c`, `src/report_pdf.c` | Rate a scan and write the report as a web page or a PDF. |

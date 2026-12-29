@@ -46,6 +46,8 @@ struct AttackWatch {
     Prober probers[SCAN_BUCKETS][WAYS];
     Service services[FLOOD_BUCKETS][WAYS];
     RuleSet *rules; /* may be NULL */
+    SearchCheck is_search; /* may be NULL */
+    void *search_user;
     Entry entries[ALERT_MAX];
     size_t count;
     unsigned next_id;
@@ -105,6 +107,12 @@ void attack_watch_set_rules(AttackWatch *w, RuleSet *rules)
 {
     rules_free(w->rules);
     w->rules = rules;
+}
+
+void attack_watch_set_search(AttackWatch *w, SearchCheck check, void *user)
+{
+    w->is_search = check;
+    w->search_user = user;
 }
 
 static uint32_t hash(uint32_t h, const char *text)
@@ -378,20 +386,27 @@ static void watch_router(AttackWatch *w, const PacketInfo *info)
 
 /* ---- The user's rules ---- */
 
+typedef struct {
+    AttackWatch *watch;
+    const uint8_t *data;
+} RuleContext;
+
 /* Repeats between the same two addresses add to one alert. When a rule matches for
  * many addresses, which a sender can fake, the later ones share a single alert, or
  * they would push all others out of the list. */
 static void on_rule(const RuleName *rule, const PacketInfo *info, void *user)
 {
-    AttackWatch *w = user;
+    const RuleContext *context = user;
+    AttackWatch *w = context->watch;
+    bool by_search = w->is_search && w->is_search(info, context->data, w->search_user);
     Entry *same = NULL, *shared = NULL;
     int pairs = 0;
 
     for (size_t i = w->count; i-- > 0 && !same;) {
         Entry *e = &w->entries[i];
         const Alert *a = &e->alert;
-        if (a->kind != ALERT_RULE || a->rule.sid != rule->sid || !active(w, e) ||
-            strcmp(a->rule.message, rule->message))
+        if (a->kind != ALERT_RULE || a->rule.sid != rule->sid || a->by_search != by_search ||
+            !active(w, e) || strcmp(a->rule.message, rule->message))
             continue;
         pairs++;
         if (!a->source[0])
@@ -404,6 +419,7 @@ static void on_rule(const RuleName *rule, const PacketInfo *info, void *user)
         bool share = pairs >= RULE_PAIRS;
         e = add_alert(w, ALERT_RULE, share ? "" : info->src, share ? "" : info->dst);
         e->alert.rule = *rule;
+        e->alert.by_search = by_search;
         e->alert.protocol = info->protocol;
         e->alert.port = info->dst_port;
     }
@@ -428,8 +444,10 @@ void attack_watch_packet(AttackWatch *w, const PacketInfo *info, const uint8_t *
         w->wall = wall; /* the clock was set back; no telling how much time passed */
     }
 
-    if (w->rules)
-        rules_packet(w->rules, info, data, w->now, on_rule, w);
+    if (w->rules) {
+        RuleContext context = {w, data};
+        rules_packet(w->rules, info, data, w->now, on_rule, &context);
+    }
     if (info->protocol == PROTO_ARP) {
         watch_router(w, info);
         return;
@@ -523,8 +541,14 @@ void alert_detail(const Alert *a, char *text, size_t size)
                      a->target, port, protocol_name(a->protocol), (unsigned)a->rule.sid, times);
         else
             snprintf(text, size,
-                     "Between many other addresses, which may be faked%s%s. Your rule %u matched "
-                     "%s.", a->port ? ", to" : "", port, (unsigned)a->rule.sid, times);
+                     "Between %s%s%s. Your rule %u matched %s.",
+                     a->by_search ? "this computer and many other addresses"
+                                  : "many other addresses, which may be faked",
+                     a->port ? ", to" : "", port, (unsigned)a->rule.sid, times);
+        if (a->by_search) {
+            size_t used = strlen(text);
+            snprintf(text + used, size - used, " A search on the Map page set this off.");
+        }
         break;
     }
 }

@@ -28,6 +28,7 @@
 #include "../src/device_watch.h"
 #include "../src/discover.h"
 #include "../src/names.h"
+#include "../src/search_traffic.h"
 
 _Static_assert(DEVICE_PORTS < SCAN_PORTS, "a map must not look like a port scan");
 
@@ -531,6 +532,61 @@ static void test_listening(void)
     device_watch_free(watch);
 }
 
+/* ---- The user's own rules during a search ---- */
+
+static SearchTraffic searching;
+
+static bool from_search(const PacketInfo *info, const uint8_t *data, void *user)
+{
+    (void)user;
+    return search_traffic_has(&searching, info, data);
+}
+
+static void on_watched(const CapturedPacket *packet, void *user)
+{
+    pthread_mutex_lock(&hearing);
+    attack_watch_packet(user, &packet->info, packet->data, packet->time);
+    pthread_mutex_unlock(&hearing);
+}
+
+/* This rule matches every packet, so each one must be put down to the search, apart
+ * from what the television sends without being asked. */
+static AttackWatch *watch_search(const AddressRange *range, Capture **capture)
+{
+    char error[CAPTURE_ERROR_LEN], filter[ATTACK_FILTER_LEN];
+    AttackWatch *watch = attack_watch_new();
+    attack_watch_set_rules(watch, rules_read("alert ip any any -> any any (sid:1000001;)"));
+    search_traffic_begin(&searching, range);
+    attack_watch_set_search(watch, from_search, NULL);
+    attack_watch_filter(watch, filter);
+    if (capture_start("home0", filter, on_watched, watch, capture, error)) {
+        check(false, "watching", error);
+        *capture = NULL;
+    }
+    return watch;
+}
+
+static void check_watched(AttackWatch *watch, Capture *capture)
+{
+    char text[512];
+    unsigned long own = 0, others = 0;
+    announce_mdns(find(NET | 40));
+    usleep(500 * 1000);
+    if (capture)
+        capture_stop(capture);
+    for (size_t i = 0; i < attack_watch_count(watch); i++) {
+        const Alert *alert = attack_watch_alert(watch, i);
+        *(alert->by_search ? &own : &others) += alert->count;
+        if (alert->by_search || strcmp(alert->source, "192.168.77.40") == 0)
+            continue;
+        alert_detail(alert, text, sizeof text);
+        check(false, "the search set off a rule", text);
+    }
+    check(own > 100 && others == 1, "watching", "saw a wrong number of packets");
+    printf("  %lu packets of the search, %lu of others\n", own, others);
+    attack_watch_free(watch);
+}
+
 static int test(void)
 {
     static Found all;
@@ -542,9 +598,12 @@ static int test(void)
               strcmp(suggestion, "192.168.77.0/24") == 0, suggestion, "is a wrong suggestion");
 
     test_listening();
+    Capture *capture;
+    AttackWatch *watch = watch_search(&range, &capture);
     clock_gettime(CLOCK_MONOTONIC, &before);
     check(discover_run(&range, &events, NULL) == 0, "search", "failed");
     clock_gettime(CLOCK_MONOTONIC, &after);
+    check_watched(watch, capture);
     for (size_t i = 0; i < N_DEVICES; i++)
         check_device(&all, &devices[i]);
     check(all.n == N_DEVICES + 1, "search", "found a wrong number of devices");
