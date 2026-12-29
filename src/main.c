@@ -1,17 +1,42 @@
 #include "scanner_page.h"
+#include "sniffer_page.h"
 
 #define APP_ID "io.github.tarunsagaram.NetWatch"
 
-static void on_narrow(AdwBreakpoint *bp, gpointer page)
+typedef struct {
+    ScannerPage *scanner;
+    SnifferPage *sniffer;
+    AdwHeaderBar *header;
+    AdwViewSwitcher *switcher; /* in the header when wide */
+    AdwViewSwitcherBar *bar;   /* at the bottom when narrow */
+} Pages;
+
+static void set_narrow(Pages *pages, gboolean narrow)
 {
-    (void)bp;
-    scanner_page_set_narrow(page, TRUE);
+    scanner_page_set_narrow(pages->scanner, narrow);
+    sniffer_page_set_narrow(pages->sniffer, narrow);
+    adw_header_bar_set_title_widget(pages->header,
+                                    narrow ? NULL : GTK_WIDGET(pages->switcher));
+    adw_view_switcher_bar_set_reveal(pages->bar, narrow);
 }
 
-static void on_wide(AdwBreakpoint *bp, gpointer page)
+static void on_narrow(AdwBreakpoint *bp, gpointer pages)
 {
     (void)bp;
-    scanner_page_set_narrow(page, FALSE);
+    set_narrow(pages, TRUE);
+}
+
+static void on_wide(AdwBreakpoint *bp, gpointer pages)
+{
+    (void)bp;
+    set_narrow(pages, FALSE);
+}
+
+static void pages_free(gpointer data)
+{
+    Pages *pages = data;
+    g_object_unref(pages->switcher);
+    g_free(pages);
 }
 
 static void on_activate(GtkApplication *app, gpointer data)
@@ -34,15 +59,37 @@ static void on_activate(GtkApplication *app, gpointer data)
     adw_view_stack_add_titled_with_icon(stack, scanner, "scanner", "Scanner",
                                         "network-wired-symbolic");
 
+    GtkWidget *sniffer = sniffer_page_new();
+    adw_view_stack_add_titled_with_icon(stack, sniffer, "sniffer", "Sniffer",
+                                        "network-transmit-receive-symbolic");
+    sniffer_page_follow_scans(SNIFFER_PAGE(sniffer), SCANNER_PAGE(scanner));
+
+    GtkWidget *header = adw_header_bar_new();
+    GtkWidget *switcher = adw_view_switcher_new();
+    adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(switcher), stack);
+    adw_view_switcher_set_policy(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_SWITCHER_POLICY_WIDE);
+    GtkWidget *bar = adw_view_switcher_bar_new();
+    adw_view_switcher_bar_set_stack(ADW_VIEW_SWITCHER_BAR(bar), stack);
+
+    Pages *pages = g_new0(Pages, 1);
+    pages->scanner = SCANNER_PAGE(scanner);
+    pages->sniffer = SNIFFER_PAGE(sniffer);
+    pages->header = ADW_HEADER_BAR(header);
+    pages->switcher = g_object_ref_sink(ADW_VIEW_SWITCHER(switcher));
+    pages->bar = ADW_VIEW_SWITCHER_BAR(bar);
+    g_object_set_data_full(G_OBJECT(window), "pages", pages, pages_free);
+    set_narrow(pages, FALSE);
+
     GtkWidget *view = adw_toolbar_view_new();
-    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(view), adw_header_bar_new());
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(view), header);
+    adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(view), bar);
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(view), GTK_WIDGET(stack));
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(window), view);
 
     AdwBreakpoint *bp =
         adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 820px"));
-    g_signal_connect_object(bp, "apply", G_CALLBACK(on_narrow), scanner, 0);
-    g_signal_connect_object(bp, "unapply", G_CALLBACK(on_wide), scanner, 0);
+    g_signal_connect(bp, "apply", G_CALLBACK(on_narrow), pages);
+    g_signal_connect(bp, "unapply", G_CALLBACK(on_wide), pages);
     adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window), bp);
 
     gtk_window_present(GTK_WINDOW(window));

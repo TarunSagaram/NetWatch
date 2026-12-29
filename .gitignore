@@ -1,3 +1,5 @@
 /netwatch
 tests/test_scanner
 /src/resources.c
+tests/test_decode
+tests/test_scan_watch

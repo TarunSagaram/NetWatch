@@ -114,4 +114,12 @@
 .proto-icmp { color: @filtered_color; }
 .proto-arp { color: @arp_color; }
 .details { padding: 14px; }
+.result-open { color: @signal_color; font-weight: 700; }
+.result-filtered { color: @filtered_color; }
+.command-bar dropdown > button {
+  border-radius: 18px;
+  min-height: 48px;
+  padding: 0 14px;
+}
+.hex, .hex text { background: none; }
 .hex { font-family: monospace; font-feature-settings: "tnum"; }
